@@ -7,7 +7,9 @@ import Combine
 /// cookies to the parser and the media transfers.
 struct BrowserView: View {
     @ObservedObject var settings: AppSettings
+    var initialURL: URL? = nil
     var onImport: (BrowserImport, ImportRequest.Behavior) -> Void
+    var onCaptureMetadata: ((BrowserNotePayload) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -50,7 +52,9 @@ struct BrowserView: View {
             }
             .task {
                 model.startSessionObservation()
-                if model.address.isEmpty { model.load("https://www.xiaohongshu.com/explore") }
+                if model.address.isEmpty {
+                    model.load(initialURL?.absoluteString ?? "https://www.xiaohongshu.com/explore")
+                }
             }
             .onDisappear {
                 model.stopSessionObservation()
@@ -110,69 +114,88 @@ struct BrowserView: View {
     private var bottomBar: some View {
         let canImport = model.currentNoteURL != nil && !isImporting
         return XHSGlassContainer(spacing: 6) {
-            HStack(spacing: 6) {
+            if let onCaptureMetadata {
                 Button {
-                    importCurrent(.direct)
+                    captureMetadata(onCaptureMetadata)
                 } label: {
-                    Label(L10n.text("browser.download_this"), systemImage: "arrow.down.circle.fill")
+                    Label(L10n.text("browser.capture_metadata"), systemImage: "arrow.triangle.2.circlepath")
                         .lineLimit(1)
-                        .minimumScaleFactor(0.72)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(.white)
                         .opacity(canImport ? 1 : 0.45)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 16)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .xhsGlass(tint: .coral, prominent: true, interactive: canImport, in: Capsule())
                 .disabled(!canImport)
-                .layoutPriority(1)
+                .accessibilityIdentifier("browser-capture-metadata")
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        importCurrent(.direct)
+                    } label: {
+                        Label(L10n.text("browser.download_this"), systemImage: "arrow.down.circle.fill")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                            .foregroundStyle(.white)
+                            .opacity(canImport ? 1 : 0.45)
+                            .padding(.horizontal, 10)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .xhsGlass(tint: .coral, prominent: true, interactive: canImport, in: Capsule())
+                    .disabled(!canImport)
+                    .layoutPriority(1)
 
-                Button {
-                    importCurrent(.select)
-                } label: {
-                    Label(L10n.text("browser.choose"), systemImage: "checklist")
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
-                        .foregroundStyle(.primary)
-                        .opacity(canImport ? 1 : 0.45)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 44)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .xhsGlass(interactive: canImport, in: Capsule())
-                .disabled(!canImport)
+                    Button {
+                        importCurrent(.select)
+                    } label: {
+                        Label(L10n.text("browser.choose"), systemImage: "checklist")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                            .foregroundStyle(.primary)
+                            .opacity(canImport ? 1 : 0.45)
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .xhsGlass(interactive: canImport, in: Capsule())
+                    .disabled(!canImport)
 
-                Button {
-                    importCurrent(.informationOnly)
-                } label: {
-                    Label(L10n.text("browser.save_caption"), systemImage: "text.alignleft")
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
-                        .foregroundStyle(.primary)
-                        .opacity(canImport ? 1 : 0.45)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 44)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .xhsGlass(interactive: canImport, in: Capsule())
-                .disabled(!canImport)
+                    Button {
+                        importCurrent(.informationOnly)
+                    } label: {
+                        Label(L10n.text("browser.save_caption"), systemImage: "text.alignleft")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                            .foregroundStyle(.primary)
+                            .opacity(canImport ? 1 : 0.45)
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .xhsGlass(interactive: canImport, in: Capsule())
+                    .disabled(!canImport)
 
-                Button {
-                    model.refreshLinks()
-                    showsLinks = true
-                } label: {
-                    Image(systemName: "list.bullet.rectangle")
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
+                    Button {
+                        model.refreshLinks()
+                        showsLinks = true
+                    } label: {
+                        Image(systemName: "list.bullet.rectangle")
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .xhsGlass(interactive: true, in: Circle())
+                    .accessibilityLabel(L10n.text("browser.links"))
+                    .accessibilityIdentifier("browser-links-button")
                 }
-                .buttonStyle(.plain)
-                .xhsGlass(interactive: true, in: Circle())
-                .accessibilityLabel(L10n.text("browser.links"))
-                .accessibilityIdentifier("browser-links-button")
             }
         }
         .font(.footnote.weight(.semibold))
@@ -298,6 +321,24 @@ struct BrowserView: View {
                 .scrollClipDisabled()
             }
             .padding(20)
+        }
+    }
+
+    private func captureMetadata(_ handler: @escaping (BrowserNotePayload) -> Void) {
+        guard !isImporting else { return }
+        guard model.currentNoteURL != nil else {
+            model.alert = L10n.text("browser.no_note")
+            return
+        }
+        isImporting = true
+        Task {
+            defer { isImporting = false }
+            if let payload = await model.extractCurrentNote() {
+                handler(payload)
+                dismiss()
+            } else {
+                model.alert = L10n.text("browser.no_note")
+            }
         }
     }
 

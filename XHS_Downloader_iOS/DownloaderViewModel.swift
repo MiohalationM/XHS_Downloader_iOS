@@ -62,9 +62,24 @@ actor PhotoLibraryService: PhotoLibraryServing {
         return status == .authorized || status == .limited
     }
 
+    nonisolated static func findExistingAppAlbums() -> [PHAssetCollection] {
+        var matches: [PHAssetCollection] = []
+        PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
+            .enumerateObjects { collection, _, _ in
+                if collection.localizedTitle == Self.albumName {
+                    matches.append(collection)
+                }
+            }
+        return matches
+    }
+
     func albumIdentifier() async throws -> String {
         if let id = UserDefaults.standard.string(forKey: "photos.albumIdentifier"),
            PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject != nil { return id }
+        if let existing = Self.findExistingAppAlbums().first {
+            UserDefaults.standard.set(existing.localIdentifier, forKey: "photos.albumIdentifier")
+            return existing.localIdentifier
+        }
         if let task = albumCreation { return try await task.value }
         let task = Task<String, Error> {
             let box = IdentifierBox()
@@ -163,6 +178,21 @@ actor PhotoLibraryService: PhotoLibraryServing {
     }
 }
 
+struct MetadataRepairProgress: Equatable, Sendable {
+    var total: Int
+    var completed: Int
+    var updated: Int
+    var failed: Int
+    var isRunning: Bool
+}
+
+enum MetadataRefreshOutcome: Equatable, Sendable {
+    case updated
+    case unchanged
+    case needsBrowser(URL)
+    case failed(String)
+}
+
 @MainActor
 final class DownloadCoordinator: ObservableObject {
     @Published private(set) var tasks: [DownloadTaskRecord]
@@ -203,6 +233,37 @@ final class DownloadCoordinator: ObservableObject {
     @Published private(set) var loadError: String?
     @Published private(set) var isLoaded = false
     @Published private(set) var archiveRevision = 0
+    @Published private(set) var libraryRevision: Int = 0
+    @Published private(set) var metadataRepairProgress: MetadataRepairProgress?
+    var metadataRepairCooldown: TimeInterval = 300
+    var repairableMetadataCount: Int { notes.filter(\.needsMetadataRepair).count }
+
+    private enum MetadataRepairState {
+        case queued
+        case running
+        case succeeded
+        case cooldown(until: Date)
+    }
+
+    private struct MetadataRepairJob {
+        let noteKey: String
+        let force: Bool
+        let trackBatchProgress: Bool
+    }
+
+    private let repairPacer = RequestPacer()
+    private var repairDownloader: XHSDownloader?
+    private var repairDownloaderPolicy: DownloadPolicy?
+    private var repairStates: [String: MetadataRepairState] = [:]
+    private var repairRunTokens: [String: UUID] = [:]
+    private var repairQueue: [MetadataRepairJob] = []
+    private var repairWorkerTask: Task<Void, Never>?
+    private var previousRepairWorker: Task<Void, Never>?
+    private var repairWorkerID: UUID?
+    private var activeWorkerNoteKey: String?
+    private var activeWorkerRunToken: UUID?
+    private var isBatchRepairRunning = false
+
     private var startup: Task<Void, Never>?
     private var writes: Task<Bool, Never>?
     private var noteRevision = 0
@@ -217,8 +278,6 @@ final class DownloadCoordinator: ObservableObject {
     private let activeBackgroundKeys: @Sendable () async -> Set<String>
     private var isWritingClipboard = false
     private var authorRefreshes = Set<UUID>()
-    /// Note-keyed repairs are tracked separately from task-keyed ones.
-    private var noteAuthorRefreshes = Set<String>()
     /// Progress ticks land in memory only; a single coalesced write follows.
     private var persistTask: Task<Void, Never>?
     private var backgroundSaveToken: UIBackgroundTaskIdentifier = .invalid
@@ -266,6 +325,7 @@ final class DownloadCoordinator: ObservableObject {
             self.migrateNotesFromTasksIfNeeded(loaded: loadedNotes)
             self.migrateLibraryIdentifiers()
             self.restoreArchiveGrants()
+            self.bumpLibraryRevision()
             let hasDownloading = self.tasks.contains { $0.status == .downloading }
             if hasDownloading {
                 await self.recoverInterruptedTasks()
@@ -312,6 +372,12 @@ final class DownloadCoordinator: ObservableObject {
 
     deinit {
         jobs.values.forEach { $0.cancel() }
+        repairWorkerTask?.cancel()
+        previousRepairWorker?.cancel()
+    }
+
+    private func bumpLibraryRevision() {
+        libraryRevision &+= 1
     }
 
     // MARK: - Library preferences
@@ -348,12 +414,14 @@ final class DownloadCoordinator: ObservableObject {
 
     func toggleLike(noteID: String) {
         if !likedNotes.insert(noteID).inserted { likedNotes.remove(noteID) }
+        bumpLibraryRevision()
         persistLibraryPreferences()
         AppFeedback.play(likedNotes.contains(noteID) ? .activation : .deactivation)
     }
 
     func toggleBookmark(noteID: String) {
         if !bookmarkedNotes.insert(noteID).inserted { bookmarkedNotes.remove(noteID) }
+        bumpLibraryRevision()
         persistLibraryPreferences()
         AppFeedback.play(bookmarkedNotes.contains(noteID) ? .activation : .deactivation)
     }
@@ -364,6 +432,7 @@ final class DownloadCoordinator: ObservableObject {
         guard !trimmed.isEmpty else { return nil }
         let collection = NoteCollection(name: trimmed)
         collections.append(collection)
+        bumpLibraryRevision()
         persistLibraryPreferences()
         AppFeedback.play(.success)
         return collection
@@ -374,6 +443,7 @@ final class DownloadCoordinator: ObservableObject {
         guard !trimmed.isEmpty, let index = collections.firstIndex(where: { $0.id == id }),
               collections[index].name != trimmed else { return }
         collections[index].name = trimmed
+        bumpLibraryRevision()
         persistLibraryPreferences()
         AppFeedback.play(.confirmation)
     }
@@ -381,6 +451,7 @@ final class DownloadCoordinator: ObservableObject {
     func deleteCollection(_ id: UUID) {
         guard collections.contains(where: { $0.id == id }) else { return }
         collections.removeAll { $0.id == id }
+        bumpLibraryRevision()
         persistLibraryPreferences()
         AppFeedback.play(.success)
     }
@@ -391,6 +462,7 @@ final class DownloadCoordinator: ObservableObject {
         if included { collections[index].noteIDs.formUnion(noteIDs) }
         else { collections[index].noteIDs.subtract(noteIDs) }
         guard previous != collections[index].noteIDs else { return }
+        bumpLibraryRevision()
         persistLibraryPreferences()
         AppFeedback.play(.selection)
     }
@@ -425,6 +497,7 @@ final class DownloadCoordinator: ObservableObject {
         guard (authorRemarks[authorKey] ?? "") != trimmed else { return }
         if trimmed.isEmpty { authorRemarks.removeValue(forKey: authorKey) }
         else { authorRemarks[authorKey] = trimmed }
+        bumpLibraryRevision()
         persistLibraryPreferences()
         AppFeedback.play(.confirmation)
     }
@@ -436,38 +509,204 @@ final class DownloadCoordinator: ObservableObject {
 
     // MARK: - Note library
 
-    /// Also fills notes missing after an interrupted write. Existing note text
-    /// remains authoritative, and explicit note deletion removes its tasks too.
+    /// Matches two stored notes that represent the same Xiaohongshu post even
+    /// when one was created under a legacy `"url:..."` key and the other under
+    /// `"note:<noteID>"`.
+    private static func matchingNoteIndex(for candidate: StoredNote, in list: [StoredNote]) -> Int? {
+        if let exact = list.firstIndex(where: { $0.id == candidate.id }) {
+            return exact
+        }
+        if let candidateNoteID = NoteMediaReconciler.effectiveNoteID(of: candidate),
+           let byNoteID = list.firstIndex(where: { NoteMediaReconciler.effectiveNoteID(of: $0) == candidateNoteID }) {
+            return byNoteID
+        }
+        let candidateLinks = [candidate.canonicalURL, candidate.sourceLink]
+            .compactMap(nonEmptyTrimmed)
+        guard !candidateLinks.isEmpty else { return nil }
+        return list.firstIndex { existing in
+            let existingLinks = [existing.canonicalURL, existing.sourceLink]
+                .compactMap(nonEmptyTrimmed)
+            for left in candidateLinks {
+                for right in existingLinks where XHSURLDetector.linksMatch(left, right) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// Merges supplementary fields (especially `mediaAssets` saved by tasks or
+    /// split duplicate notes) into an existing `StoredNote` while keeping
+    /// existing note text and metadata authoritative.
+    private static func mergeSupplementaryNote(
+        existing: StoredNote,
+        incoming: StoredNote,
+        hiddenMediaIDs: Set<String>
+    ) -> StoredNote {
+        var combined = existing
+        if combined.id.hasPrefix("url:"), incoming.id.hasPrefix("note:") {
+            combined.id = incoming.id
+        }
+        if combined.noteID == nil, let incomingNoteID = NoteMediaReconciler.effectiveNoteID(of: incoming) {
+            combined.noteID = incomingNoteID
+        }
+        if combined.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !incoming.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            combined.canonicalURL = incoming.canonicalURL
+        }
+        if let incomingSource = nonEmptyTrimmed(incoming.sourceLink),
+           Self.isShortLink(incomingSource) || !XHSURLDetector.linksMatch(combined.canonicalURL, incomingSource) {
+            combined.sourceLink = mergeSourceLink(combined.sourceLink, incomingSource)
+        }
+        if combined.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !incoming.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            combined.title = incoming.title
+        }
+        if combined.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !incoming.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            combined.body = incoming.body
+        }
+        // Keep existing non-empty metadata fields authoritative; only fill gaps from incoming.
+        if nonEmptyTrimmed(combined.metadata.userName) == nil, let v = nonEmptyTrimmed(incoming.metadata.userName) { combined.metadata.userName = v }
+        if nonEmptyTrimmed(combined.metadata.userId) == nil, let v = nonEmptyTrimmed(incoming.metadata.userId) { combined.metadata.userId = v }
+        if nonEmptyTrimmed(combined.metadata.title) == nil, let v = nonEmptyTrimmed(incoming.metadata.title) { combined.metadata.title = v }
+        if nonEmptyTrimmed(combined.metadata.publishTime) == nil, let v = nonEmptyTrimmed(incoming.metadata.publishTime) { combined.metadata.publishTime = v }
+        if nonEmptyTrimmed(combined.metadata.redId) == nil, let v = nonEmptyTrimmed(incoming.metadata.redId) { combined.metadata.redId = v }
+        if combined.metadata.avatarURL == nil, let v = incoming.metadata.avatarURL { combined.metadata.avatarURL = v }
+        if combined.metadata.topics?.isEmpty != false, let v = incoming.metadata.topics, !v.isEmpty { combined.metadata.topics = v }
+        if combined.metadata.publishedAt == nil, let v = incoming.metadata.publishedAt { combined.metadata.publishedAt = v }
+        if combined.metadata.profileURL == nil, let v = incoming.metadata.profileURL { combined.metadata.profileURL = v }
+        let allowedIncomingAssets = incoming.mediaAssets.filter { !hiddenMediaIDs.contains($0.localIdentifier) }
+        if !allowedIncomingAssets.isEmpty {
+            combined.mediaAssets = mergeAssets(combined.mediaAssets, allowedIncomingAssets)
+        }
+        if let incomingGrants = incoming.archiveGrants, !incomingGrants.isEmpty {
+            let mergedGrants = ArchiveGrant.merging(combined.archiveGrants ?? [], fallback: incomingGrants)
+            if !mergedGrants.isEmpty { combined.archiveGrants = mergedGrants }
+        }
+        if !incoming.archiveTextPaths.isEmpty {
+            combined.archiveTextPaths = Array(Set(combined.archiveTextPaths + incoming.archiveTextPaths)).sorted()
+        }
+        if let incomingReused = incoming.reusedArchiveTextPaths, !incomingReused.isEmpty {
+            let mergedReusedCaptions = Array(Set((combined.reusedArchiveTextPaths ?? []) + incomingReused)).sorted()
+            combined.reusedArchiveTextPaths = mergedReusedCaptions.isEmpty ? nil : mergedReusedCaptions
+        }
+        if !combined.mediaAssets.isEmpty && combined.informationOnly && !incoming.informationOnly {
+            combined.informationOnly = false
+        }
+        return combined
+    }
+
+    private func remapLibraryNoteIDs(_ mapping: [String: String]) {
+        guard !mapping.isEmpty else { return }
+        let remappedLikes = Set(likedNotes.map { mapping[$0] ?? $0 })
+        let remappedBookmarks = Set(bookmarkedNotes.map { mapping[$0] ?? $0 })
+        var collectionsChanged = false
+        for index in collections.indices {
+            let next = Set(collections[index].noteIDs.map { mapping[$0] ?? $0 })
+            if next != collections[index].noteIDs {
+                collections[index].noteIDs = next
+                collectionsChanged = true
+            }
+        }
+        let prefsChanged = remappedLikes != likedNotes || remappedBookmarks != bookmarkedNotes || collectionsChanged
+        if prefsChanged {
+            likedNotes = remappedLikes
+            bookmarkedNotes = remappedBookmarks
+            persistLibraryPreferences()
+        }
+    }
+
+    /// Also fills notes missing after an interrupted write, folds legacy split
+    /// `"url:"` / `"note:"` duplicates, and backfills media assets recorded on
+    /// tasks before `finish(taskID:)` ran. Existing note text remains
+    /// authoritative, and explicit note deletion removes its tasks too.
     private func migrateNotesFromTasksIfNeeded(loaded: [StoredNote]) {
-        let existingIDs = Set(loaded.map(\.id))
-        var merged: [String: StoredNote] = [:]
-        for task in tasks {
-            guard let note = storedNote(from: task), !existingIDs.contains(note.id) else { continue }
-            if let existing = merged[note.id] {
-                var combined = existing
-                combined.mediaAssets = Self.mergeAssets(existing.mediaAssets, note.mediaAssets)
-                combined.archiveGrants = ArchiveGrant.merging(existing.archiveGrants ?? [], fallback: note.archiveGrants ?? [])
-                combined.archiveTextPaths = Array(Set(existing.archiveTextPaths + note.archiveTextPaths)).sorted()
-                let mergedReusedCaptions = Array(Set((existing.reusedArchiveTextPaths ?? []) + (note.reusedArchiveTextPaths ?? []))).sorted()
-                combined.reusedArchiveTextPaths = mergedReusedCaptions.isEmpty ? nil : mergedReusedCaptions
-                combined.createdAt = min(existing.createdAt, note.createdAt)
-                combined.updatedAt = max(existing.updatedAt, note.updatedAt)
-                merged[note.id] = combined
+        var reconciled: [StoredNote] = []
+        var idRemap: [String: String] = [:]
+
+        // 1. Fold any already-split notes inside `loaded` (preferring `note:` keys).
+        let orderedLoaded = loaded.sorted { lhs, rhs in
+            let lhsPreferred = lhs.id.hasPrefix("note:")
+            let rhsPreferred = rhs.id.hasPrefix("note:")
+            if lhsPreferred != rhsPreferred { return lhsPreferred }
+            return lhs.createdAt == rhs.createdAt ? lhs.id < rhs.id : lhs.createdAt > rhs.createdAt
+        }
+        for note in orderedLoaded {
+            if let index = Self.matchingNoteIndex(for: note, in: reconciled) {
+                let previousID = reconciled[index].id
+                var merged = Self.mergeSupplementaryNote(
+                    existing: reconciled[index],
+                    incoming: note,
+                    hiddenMediaIDs: hiddenMediaIDs
+                )
+                merged.createdAt = min(reconciled[index].createdAt, note.createdAt)
+                merged.updatedAt = max(reconciled[index].updatedAt, note.updatedAt)
+                if merged.id != previousID { idRemap[previousID] = merged.id }
+                if note.id != merged.id { idRemap[note.id] = merged.id }
+                reconciled[index] = merged
             } else {
-                merged[note.id] = note
+                reconciled.append(note)
             }
         }
-        guard !merged.isEmpty else { return }
-        notes = (loaded + Array(merged.values)).sorted { $0.createdAt > $1.createdAt }
-        // Backfill the join key, otherwise deleting a migrated note cannot find
-        // its task and the next empty-library launch migrates it back.
-        for index in tasks.indices where tasks[index].noteKey == nil {
-            if let note = storedNote(from: tasks[index]) {
-                tasks[index].noteKey = note.id
+
+        // 2. Project every task and either add missing notes or backfill missing
+        //    media assets / archive paths / links into existing notes.
+        var addedAnyNew = false
+        for task in tasks {
+            guard let projected = storedNote(from: task) else { continue }
+            if let index = Self.matchingNoteIndex(for: projected, in: reconciled) {
+                let before = reconciled[index]
+                var merged = Self.mergeSupplementaryNote(
+                    existing: before,
+                    incoming: projected,
+                    hiddenMediaIDs: hiddenMediaIDs
+                )
+                if merged != before {
+                    if merged.id != before.id { idRemap[before.id] = merged.id }
+                    if projected.id != merged.id { idRemap[projected.id] = merged.id }
+                    merged.updatedAt = max(before.updatedAt, projected.updatedAt)
+                    reconciled[index] = merged
+                }
+            } else {
+                reconciled.append(projected)
+                addedAnyNew = true
             }
         }
+
+        let sortedReconciled = reconciled.sorted {
+            $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
+        }
+        let sortedLoaded = loaded.sorted {
+            $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
+        }
+
+        var taskKeysChanged = false
+        for index in tasks.indices {
+            if let currentKey = tasks[index].noteKey, let mapped = idRemap[currentKey], mapped != currentKey {
+                tasks[index].noteKey = mapped
+                taskKeysChanged = true
+            } else if tasks[index].noteKey == nil, let projected = storedNote(from: tasks[index]) {
+                let targetID = Self.matchingNoteIndex(for: projected, in: sortedReconciled)
+                    .map { sortedReconciled[$0].id } ?? projected.id
+                tasks[index].noteKey = targetID
+                taskKeysChanged = true
+            }
+        }
+
+        let notesChanged = sortedReconciled != sortedLoaded
+        guard notesChanged || taskKeysChanged || !idRemap.isEmpty else { return }
+        if notesChanged {
+            notes = sortedReconciled
+        }
+        if !idRemap.isEmpty {
+            remapLibraryNoteIDs(idRemap)
+        }
+        bumpLibraryRevision()
         persistNotes()
-        migrateLibraryIdentifiers()
+        if addedAnyNew || taskKeysChanged {
+            migrateLibraryIdentifiers()
+        }
     }
 
     /// Older builds keyed likes, bookmarks and collections by task UUID; the note
@@ -490,6 +729,7 @@ final class DownloadCoordinator: ObservableObject {
         for index in collections.indices {
             collections[index].noteIDs = Set(collections[index].noteIDs.map { mapping[$0] ?? $0 })
         }
+        bumpLibraryRevision()
         persistLibraryPreferences()
     }
 
@@ -522,18 +762,23 @@ final class DownloadCoordinator: ObservableObject {
     /// Projects a task into the durable note shape. Called after every save so
     /// the library never depends on the task row surviving.
     private func storedNote(from task: DownloadTaskRecord) -> StoredNote? {
+        let sourceLink = task.normalizedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? nil : task.normalizedURL
         guard let resolved = task.resolvedNote else {
-            // A text-only note still has enough to be kept.
+            // A text-only or legacy media-only task still has enough to be kept
+            // as a repairable note instead of becoming an orphan asset card.
             let body = task.noteText
             let title = task.title
             guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                    || !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !task.mediaAssets.isEmpty else { return nil }
             let note = StoredNote(id: task.noteKey ?? StoredNote.key(noteID: nil, url: task.normalizedURL),
                                   noteID: nil, canonicalURL: task.normalizedURL, title: title, body: body,
                                   metadata: NoteMetadata(), createdAt: task.createdAt,
                                   mediaAssets: task.mediaAssets, archiveTextPaths: task.archiveTextPaths ?? [],
                                   informationOnly: task.informationOnly ?? false,
-                                  reusedArchiveTextPaths: task.reusedArchiveTextPaths)
+                                  reusedArchiveTextPaths: task.reusedArchiveTextPaths,
+                                  sourceLink: sourceLink)
             return addingArchiveGrant(to: note, task: task)
         }
         let note = StoredNote(id: task.noteKey ?? StoredNote.key(noteID: resolved.noteID, url: task.normalizedURL),
@@ -546,7 +791,8 @@ final class DownloadCoordinator: ObservableObject {
                               mediaAssets: task.mediaAssets,
                               archiveTextPaths: task.archiveTextPaths ?? [],
                               informationOnly: task.informationOnly ?? false,
-                              reusedArchiveTextPaths: task.reusedArchiveTextPaths)
+                              reusedArchiveTextPaths: task.reusedArchiveTextPaths,
+                              sourceLink: sourceLink)
         return addingArchiveGrant(to: note, task: task)
     }
 
@@ -571,32 +817,103 @@ final class DownloadCoordinator: ObservableObject {
             }
         }
         ArchiveAccess.shared.register(available + notes.flatMap { $0.archiveGrants ?? [] })
-        if changed { persistNotes() }
+        if changed {
+            bumpLibraryRevision()
+            persistNotes()
+        }
     }
 
     /// Upserts the task's note. Media, captions and metadata are merged rather
     /// than replaced, so a partial retry cannot drop an earlier success.
     private func syncNote(for taskID: UUID, refreshContent: Bool = true) {
         guard let task = task(for: taskID), let note = storedNote(from: task) else { return }
-        if let index = notes.firstIndex(where: { $0.id == note.id }) {
+        if let index = Self.matchingNoteIndex(for: note, in: notes) {
             var updated = notes[index]
+            let previousID = updated.id
+            if updated.id.hasPrefix("url:"), note.id.hasPrefix("note:") {
+                updated.id = note.id
+            }
+            if updated.noteID == nil, let incomingNoteID = NoteMediaReconciler.effectiveNoteID(of: note) {
+                updated.noteID = incomingNoteID
+            }
             if refreshContent {
                 if !note.title.isEmpty { updated.title = note.title }
                 if !note.body.isEmpty { updated.body = note.body }
                 updated.metadata = Self.mergeMetadata(updated.metadata, note.metadata)
-                updated.canonicalURL = note.canonicalURL
+                if !note.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    updated.canonicalURL = note.canonicalURL
+                }
             }
+            updated.sourceLink = Self.mergeSourceLink(updated.sourceLink, note.sourceLink)
             updated.archiveGrants = ArchiveGrant.merging(updated.archiveGrants ?? [], fallback: note.archiveGrants ?? [])
             updated.mediaAssets = Self.mergeAssets(notes[index].mediaAssets, note.mediaAssets)
             updated.archiveTextPaths = Array(Set(notes[index].archiveTextPaths + note.archiveTextPaths)).sorted()
             let mergedReusedCaptions = Array(Set((notes[index].reusedArchiveTextPaths ?? []) + (note.reusedArchiveTextPaths ?? []))).sorted()
             updated.reusedArchiveTextPaths = mergedReusedCaptions.isEmpty ? nil : mergedReusedCaptions
+            if !updated.mediaAssets.isEmpty && updated.informationOnly && !note.informationOnly {
+                updated.informationOnly = false
+            }
             updated.updatedAt = Date()
             notes[index] = updated
+            if updated.id != previousID {
+                remapLibraryNoteIDs([previousID: updated.id])
+                for taskIndex in tasks.indices where tasks[taskIndex].noteKey == previousID {
+                    tasks[taskIndex].noteKey = updated.id
+                }
+            }
+            if let taskIndex = tasks.firstIndex(where: { $0.id == taskID }), tasks[taskIndex].noteKey != updated.id {
+                tasks[taskIndex].noteKey = updated.id
+            }
         } else {
             notes.insert(note, at: 0)
         }
+        bumpLibraryRevision()
         persistNotes()
+    }
+
+    /// Deterministically re-attaches orphaned Photos album assets back to their
+    /// owning stored notes (and matching task records) when legacy records have
+    /// missing or stale `PHAsset.localIdentifier` references.
+    @discardableResult
+    func reconcileOrphanPhotos(_ candidates: [OrphanPhotoCandidate], presentPhotoIDs: Set<String>) -> Int {
+        let result = NoteMediaReconciler.reconcile(
+            notes: notes,
+            candidates: candidates,
+            presentPhotoIDs: presentPhotoIDs,
+            hiddenMediaIDs: hiddenMediaIDs
+        )
+        guard !result.healedNoteIDs.isEmpty else { return 0 }
+        notes = result.notes
+        let healedByID = Dictionary(
+            result.notes.filter { result.healedNoteIDs.contains($0.id) }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for taskIndex in tasks.indices {
+            let task = tasks[taskIndex]
+            let matchedNote: StoredNote? =
+                (task.noteKey.flatMap { healedByID[$0] })
+                ?? task.resolvedNote.flatMap { resolved in
+                    healedByID.values.first { NoteMediaReconciler.effectiveNoteID(of: $0) == resolved.noteID }
+                }
+            guard let matchedNote else { continue }
+            let healedSourceIDs = Set(matchedNote.mediaAssets.compactMap(\.sourceMediaID))
+            let healedFileNames = Set(matchedNote.mediaAssets.map { $0.fileName.lowercased() }.filter { !$0.isEmpty })
+            let prunedExisting = tasks[taskIndex].mediaAssets.filter { record in
+                if record.localIdentifier.hasPrefix("file:") && !record.archivePaths.isEmpty { return true }
+                if presentPhotoIDs.contains(record.localIdentifier) { return true }
+                if let src = record.sourceMediaID, healedSourceIDs.contains(src) { return false }
+                if !record.fileName.isEmpty, healedFileNames.contains(record.fileName.lowercased()) { return false }
+                return true
+            }
+            let merged = Self.mergeAssets(prunedExisting, matchedNote.mediaAssets)
+            if merged != tasks[taskIndex].mediaAssets {
+                tasks[taskIndex].mediaAssets = merged
+                tasks[taskIndex].updatedAt = Date()
+            }
+        }
+        bumpLibraryRevision()
+        persistNotes()
+        return result.healedNoteIDs.count
     }
 
     @discardableResult
@@ -641,7 +958,9 @@ final class DownloadCoordinator: ObservableObject {
             note.archiveGrants?.contains { candidate in grants.contains { $0.rootPath == candidate.rootPath } } == true
         }.flatMap(\.mediaAssets).map { "file:" + $0.archivePaths.joined(separator: "\n") }
         MediaPreviewImages.shared.remove(identifiers: affected)
+        MediaThumbnailCache.shared.remove(identifiers: affected)
         archiveRevision += 1
+        bumpLibraryRevision()
         AppFeedback.play(.success)
     }
 
@@ -797,7 +1116,10 @@ final class DownloadCoordinator: ObservableObject {
                 tasks[index].mediaAssets.removeAll(where: matchesRequested)
                 if tasks[index].mediaAssets.count != before { changed = true }
             }
-            if changed { persistNotes() }
+            if changed {
+                bumpLibraryRevision()
+                persistNotes()
+            }
         }
         await flushPersistence()
     }
@@ -864,9 +1186,15 @@ final class DownloadCoordinator: ObservableObject {
         }
         tasks.removeAll { related.contains($0.id) }
         notes.removeAll { ids.contains($0.id) }
+        for id in ids {
+            repairStates.removeValue(forKey: id)
+            repairRunTokens.removeValue(forKey: id)
+        }
+        repairQueue.removeAll { ids.contains($0.noteKey) && !$0.trackBatchProgress }
         likedNotes.subtract(ids)
         bookmarkedNotes.subtract(ids)
         for index in collections.indices { collections[index].noteIDs.subtract(ids) }
+        bumpLibraryRevision()
         persistLibraryPreferences()
         guard await persistNotes().value else { throw CocoaError(.fileWriteUnknown) }
         AppFeedback.play(.success)
@@ -907,70 +1235,630 @@ final class DownloadCoordinator: ObservableObject {
         return false
     }
 
-    /// Repair a note that is missing its author, keyed by note identity. The feed
-    /// no longer knows task UUIDs, so this is the entry point it uses.
-    func restoreMissingAuthor(noteKey: String) async {
-        guard let note = notes.first(where: { $0.id == noteKey }),
-              note.metadata.userName?.isEmpty != false,
-              let url = URL(string: note.canonicalURL),
-              !noteAuthorRefreshes.contains(noteKey) else { return }
-        noteAuthorRefreshes.insert(noteKey)
-        let active = XHSDownloader(session: injectedSession, policy: settings.policy, pacer: pacer)
+    // MARK: - Metadata repair engine
+
+    private func activeRepairDownloader() -> XHSDownloader {
+        let currentPolicy = settings.policy
+        if let existing = repairDownloader, repairDownloaderPolicy == currentPolicy {
+            return existing
+        }
+        let created = XHSDownloader(session: injectedSession, policy: currentPolicy, pacer: repairPacer)
+        repairDownloader = created
+        repairDownloaderPolicy = currentPolicy
+        return created
+    }
+
+    /// Synchronous non-blocking enqueue for background auto-repair. Ignores
+    /// standalone asset cards, complete notes, and notes already queued,
+    /// running, succeeded, or in active cooldown.
+    func enqueueMetadataRepair(noteKey: String) {
+        guard !noteKey.hasPrefix("asset:"),
+              let note = note(forKey: noteKey),
+              note.needsMetadataRepair else { return }
+        let now = Date()
+        if let state = repairStates[noteKey] {
+            switch state {
+            case .queued, .running, .succeeded:
+                return
+            case .cooldown(let until):
+                if until > now { return }
+            }
+        }
+        repairStates[noteKey] = .queued
+        if !repairQueue.contains(where: { $0.noteKey == noteKey }) {
+            repairQueue.append(MetadataRepairJob(noteKey: noteKey, force: false, trackBatchProgress: false))
+        }
+        startRepairWorkerIfNeeded()
+    }
+
+    /// Runs a serial batch repair across every stored note missing core
+    /// metadata, clearing cooldowns so the user can retry immediately.
+    func repairAllMissingMetadata() {
+        guard !isBatchRepairRunning else { return }
+        let targets = notes.filter(\.needsMetadataRepair).map(\.id)
+        guard !targets.isEmpty else {
+            metadataRepairProgress = MetadataRepairProgress(total: 0, completed: 0, updated: 0, failed: 0, isRunning: false)
+            return
+        }
+        if let active = repairWorkerTask {
+            active.cancel()
+            previousRepairWorker = active
+            repairWorkerTask = nil
+            repairWorkerID = nil
+        }
+        if let runningKey = activeWorkerNoteKey,
+           let runningToken = activeWorkerRunToken,
+           repairRunTokens[runningKey] == runningToken {
+            repairStates.removeValue(forKey: runningKey)
+            repairRunTokens.removeValue(forKey: runningKey)
+        }
+        activeWorkerNoteKey = nil
+        activeWorkerRunToken = nil
+        for job in repairQueue {
+            if case .queued = repairStates[job.noteKey] {
+                repairStates.removeValue(forKey: job.noteKey)
+            }
+        }
+        repairQueue.removeAll()
+        for key in targets {
+            repairStates[key] = .queued
+            repairQueue.append(MetadataRepairJob(noteKey: key, force: true, trackBatchProgress: true))
+        }
+        isBatchRepairRunning = true
+        metadataRepairProgress = MetadataRepairProgress(
+            total: targets.count,
+            completed: 0,
+            updated: 0,
+            failed: 0,
+            isRunning: true
+        )
+        startRepairWorkerIfNeeded()
+    }
+
+    /// Cancels the active repair worker and returns pending/cancelled items
+    /// to idle (never cooldown) so they remain retryable.
+    func cancelMetadataRepair() {
+        if let active = repairWorkerTask {
+            active.cancel()
+            previousRepairWorker = active
+            repairWorkerTask = nil
+            repairWorkerID = nil
+        }
+        if let runningKey = activeWorkerNoteKey,
+           let runningToken = activeWorkerRunToken,
+           repairRunTokens[runningKey] == runningToken {
+            repairStates.removeValue(forKey: runningKey)
+            repairRunTokens.removeValue(forKey: runningKey)
+        }
+        activeWorkerNoteKey = nil
+        activeWorkerRunToken = nil
+        for job in repairQueue {
+            if case .queued = repairStates[job.noteKey] {
+                repairStates.removeValue(forKey: job.noteKey)
+            }
+        }
+        repairQueue.removeAll()
+        isBatchRepairRunning = false
+        if metadataRepairProgress?.isRunning == true {
+            metadataRepairProgress?.isRunning = false
+        }
+    }
+
+    private func startRepairWorkerIfNeeded() {
+        guard repairWorkerTask == nil, !repairQueue.isEmpty else { return }
+        let workerID = UUID()
+        let prior = previousRepairWorker
+        previousRepairWorker = nil
+        repairWorkerID = workerID
+        repairWorkerTask = Task { @MainActor [weak self] in
+            await prior?.value
+            guard let self, self.repairWorkerID == workerID, !Task.isCancelled else { return }
+            await self.drainRepairQueue(workerID: workerID)
+        }
+    }
+
+    private func drainRepairQueue(workerID: UUID) async {
+        defer {
+            if repairWorkerID == workerID {
+                repairWorkerTask = nil
+                repairWorkerID = nil
+                if isBatchRepairRunning {
+                    isBatchRepairRunning = false
+                    metadataRepairProgress?.isRunning = false
+                }
+            }
+        }
+        while !repairQueue.isEmpty {
+            if Task.isCancelled || repairWorkerID != workerID { break }
+            let job = repairQueue.removeFirst()
+            guard let current = note(forKey: job.noteKey) else {
+                repairStates.removeValue(forKey: job.noteKey)
+                if job.trackBatchProgress {
+                    metadataRepairProgress?.completed += 1
+                    if isBatchRepairRunning, !repairQueue.contains(where: \.trackBatchProgress) {
+                        isBatchRepairRunning = false
+                        metadataRepairProgress?.isRunning = false
+                    }
+                }
+                continue
+            }
+            if !job.force, !current.needsMetadataRepair {
+                repairStates[job.noteKey] = .succeeded
+                continue
+            }
+            let outcome = await performMetadataRefresh(noteKey: job.noteKey, trackAsWorkerJob: true)
+            if Task.isCancelled || repairWorkerID != workerID { break }
+            if job.trackBatchProgress, var progress = metadataRepairProgress {
+                progress.completed += 1
+                switch outcome {
+                case .updated:
+                    progress.updated += 1
+                case .unchanged:
+                    break
+                case .needsBrowser, .failed:
+                    progress.failed += 1
+                }
+                if !repairQueue.contains(where: \.trackBatchProgress) {
+                    progress.isRunning = false
+                    isBatchRepairRunning = false
+                }
+                metadataRepairProgress = progress
+            }
+        }
+    }
+
+    /// Force-refreshes a single note's metadata across ordered candidate URLs
+    /// (bypassing cooldown). Cancellation leaves the note idle for retry.
+    func refreshNoteMetadata(noteKey: String) async -> MetadataRefreshOutcome {
+        await performMetadataRefresh(noteKey: noteKey, trackAsWorkerJob: false)
+    }
+
+    private func performMetadataRefresh(noteKey: String, trackAsWorkerJob: Bool) async -> MetadataRefreshOutcome {
+        if Task.isCancelled { return .unchanged }
+        guard note(forKey: noteKey) != nil else {
+            return .failed(XHSDownloaderError.missingLinks.localizedDescription)
+        }
+        let runToken = UUID()
+        repairStates[noteKey] = .running
+        repairRunTokens[noteKey] = runToken
+        if trackAsWorkerJob {
+            activeWorkerNoteKey = noteKey
+            activeWorkerRunToken = runToken
+        }
+        defer {
+            if trackAsWorkerJob, activeWorkerRunToken == runToken {
+                activeWorkerNoteKey = nil
+                activeWorkerRunToken = nil
+            }
+        }
+
+        if injectedSession == nil {
+            await WebSession.shared.ensureSynchronized()
+        }
+        if Task.isCancelled {
+            clearRunningState(for: noteKey, token: runToken)
+            return .unchanged
+        }
+
+        guard let currentNote = note(forKey: noteKey) else {
+            clearRunningState(for: noteKey, token: runToken)
+            return .failed(XHSDownloaderError.missingLinks.localizedDescription)
+        }
+
+        let active = activeRepairDownloader()
         let naming = XHSDownloader.NamingContext(
             preferences: NamingPreferences(enabled: false, template: NamingFormatter.defaultTemplate,
                                            timeZone: .current),
-            downloadInstant: note.createdAt)
-        do {
-            let refreshed = try await active.resolveNote(from: url.absoluteString, naming: naming)
-            guard note.noteID == nil || refreshed.noteID == note.noteID,
-                  refreshed.metadata.userName?.isEmpty == false else { return }
-            updateNote(id: noteKey) { stored in
-                stored.metadata = Self.mergeMetadata(stored.metadata, refreshed.metadata)
-                stored.title = stored.title.isEmpty ? refreshed.title : stored.title
+            downloadInstant: currentNote.createdAt
+        )
+        let (candidates, resolvedNoteID) = candidateMetadataURLs(for: currentNote, downloader: active)
+
+        var bestResolved: ResolvedNote?
+        var lastError: Error = XHSDownloaderError.invalidURL
+
+        for candidate in candidates {
+            if Task.isCancelled {
+                clearRunningState(for: noteKey, token: runToken)
+                return .unchanged
             }
-            // Keep any task that produced this note in step so a later sync does
-            // not write the old author back.
-            for task in tasks where task.noteKey == noteKey {
-                update(task.id) { record in
-                    if let current = record.resolvedNote {
-                        let merged = Self.mergeMetadata(current.metadata, refreshed.metadata)
-                        record.resolvedNote = ResolvedNote(noteID: current.noteID, canonicalURL: current.canonicalURL,
-                            title: current.title, body: current.body, metadata: merged, media: current.media)
-                    }
+            do {
+                let refreshed = try await active.resolveNote(from: candidate, naming: naming)
+                if Task.isCancelled {
+                    clearRunningState(for: noteKey, token: runToken)
+                    return .unchanged
+                }
+                guard (currentNote.noteID == nil || refreshed.noteID == currentNote.noteID),
+                      Self.hasMeaningfulMetadataOrText(refreshed) else {
+                    lastError = XHSDownloaderError.parsingFailed
+                    continue
+                }
+                if bestResolved == nil {
+                    bestResolved = refreshed
+                }
+                if !currentNote.needsMetadataRepair || Self.improvesCoreMetadata(of: currentNote, with: refreshed) {
+                    bestResolved = refreshed
+                    break
+                }
+            } catch is CancellationError {
+                clearRunningState(for: noteKey, token: runToken)
+                return .unchanged
+            } catch {
+                if Task.isCancelled {
+                    clearRunningState(for: noteKey, token: runToken)
+                    return .unchanged
+                }
+                lastError = error
+            }
+        }
+
+        if Task.isCancelled {
+            clearRunningState(for: noteKey, token: runToken)
+            return .unchanged
+        }
+
+        if let bestResolved {
+            if repairRunTokens[noteKey] == runToken {
+                repairRunTokens.removeValue(forKey: noteKey)
+            }
+            return applyRefreshedMetadata(bestResolved, toNoteKey: noteKey)
+        }
+
+        if repairRunTokens[noteKey] == runToken {
+            repairStates[noteKey] = .cooldown(until: Date().addingTimeInterval(max(0, metadataRepairCooldown)))
+            repairRunTokens.removeValue(forKey: noteKey)
+        }
+        if let browserURL = Self.browserFallbackURL(for: currentNote, noteID: resolvedNoteID) {
+            return .needsBrowser(browserURL)
+        }
+        return .failed(lastError.localizedDescription)
+    }
+
+    private func clearRunningState(for noteKey: String, token: UUID) {
+        if repairRunTokens[noteKey] == token {
+            repairStates.removeValue(forKey: noteKey)
+            repairRunTokens.removeValue(forKey: noteKey)
+        }
+    }
+
+    /// Applies structured note metadata captured from the built-in browser to an
+    /// existing stored note without performing any network request or creating a
+    /// duplicate task.
+    @discardableResult
+    func applyBrowserNoteMetadata(_ payload: BrowserNotePayload, toNoteKey noteKey: String) -> Bool {
+        guard let existing = note(forKey: noteKey) else { return false }
+        let naming = XHSDownloader.NamingContext(
+            preferences: NamingPreferences(enabled: false, template: NamingFormatter.defaultTemplate,
+                                           timeZone: .current),
+            downloadInstant: existing.createdAt
+        )
+        guard let resolved = try? downloader.resolveNote(
+            data: payload.note,
+            noteID: payload.noteID,
+            canonicalURL: payload.pageURL,
+            comments: payload.comments,
+            naming: naming
+        ) else {
+            return false
+        }
+        guard existing.noteID == nil || existing.noteID == resolved.noteID else {
+            return false
+        }
+        repairQueue.removeAll { $0.noteKey == noteKey && !$0.trackBatchProgress }
+        repairRunTokens.removeValue(forKey: noteKey)
+        _ = applyRefreshedMetadata(resolved, toNoteKey: noteKey)
+        return true
+    }
+
+    @discardableResult
+    private func applyRefreshedMetadata(_ refreshed: ResolvedNote, toNoteKey noteKey: String) -> MetadataRefreshOutcome {
+        guard let index = notes.firstIndex(where: { $0.id == noteKey }) else { return .unchanged }
+        let existing = notes[index]
+
+        let oldUserId = Self.nonEmptyTrimmed(existing.metadata.userId)
+        let oldUserName = Self.nonEmptyTrimmed(existing.metadata.userName)
+
+        var updated = existing
+        updated.metadata = Self.mergeMetadata(existing.metadata, refreshed.metadata)
+        if updated.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !refreshed.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.title = refreshed.title
+        }
+        if updated.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !refreshed.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.body = refreshed.body
+        }
+        if updated.noteID == nil, !refreshed.noteID.isEmpty {
+            updated.noteID = refreshed.noteID
+        }
+        let incomingURL = refreshed.canonicalURL.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !incomingURL.isEmpty {
+            let currentURL = updated.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.isShortLink(currentURL) {
+                updated.sourceLink = Self.mergeSourceLink(updated.sourceLink, currentURL)
+            }
+            if currentURL.isEmpty
+                || Self.isShortLink(currentURL)
+                || Self.hasAccessToken(incomingURL)
+                || (URL(string: currentURL).flatMap(XHSURLDetector.noteID(from:)) == nil
+                    && XHSURLDetector.noteID(from: refreshed.canonicalURL) != nil) {
+                updated.canonicalURL = incomingURL
+            }
+        }
+
+        let noteChanged = updated.metadata != existing.metadata
+            || updated.title != existing.title
+            || updated.body != existing.body
+            || updated.noteID != existing.noteID
+            || updated.canonicalURL != existing.canonicalURL
+            || updated.sourceLink != existing.sourceLink
+
+        if noteChanged {
+            updated.updatedAt = Date()
+            notes[index] = updated
+        }
+
+        let targetNoteID = updated.noteID ?? refreshed.noteID
+        var tasksChanged = false
+        for taskIndex in tasks.indices {
+            let task = tasks[taskIndex]
+            let matchesKey = task.noteKey == noteKey
+            let matchesNoteID = !targetNoteID.isEmpty && task.resolvedNote?.noteID == targetNoteID
+            guard matchesKey || matchesNoteID else { continue }
+            var record = task
+            var recordChanged = false
+            if record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !updated.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                record.title = updated.title
+                recordChanged = true
+            }
+            if record.noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !updated.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                record.noteText = updated.body
+                recordChanged = true
+            }
+            if let current = record.resolvedNote {
+                let mergedMetadata = Self.mergeMetadata(current.metadata, refreshed.metadata)
+                let newTitle = current.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? refreshed.title : current.title
+                let newBody = current.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? refreshed.body : current.body
+                let newResolved = ResolvedNote(
+                    noteID: current.noteID,
+                    canonicalURL: current.canonicalURL,
+                    title: newTitle,
+                    body: newBody,
+                    metadata: mergedMetadata,
+                    media: current.media
+                )
+                if newResolved != current {
+                    record.resolvedNote = newResolved
+                    recordChanged = true
                 }
             }
-            if let avatarURL = refreshed.metadata.avatarURL { _ = await AuthorAvatarStore.shared.imageData(for: avatarURL) }
-        } catch {
-            // Keep the offline record. A future app launch can retry.
+            if recordChanged {
+                record.updatedAt = Date()
+                tasks[taskIndex] = record
+                tasksChanged = true
+            }
         }
+
+        var remarksChanged = false
+        if oldUserId == nil,
+           let newUserId = Self.nonEmptyTrimmed(updated.metadata.userId),
+           let oldName = oldUserName,
+           oldName != newUserId,
+           let existingRemark = authorRemarks[oldName],
+           authorRemarks[newUserId] == nil {
+            authorRemarks[newUserId] = existingRemark
+            authorRemarks.removeValue(forKey: oldName)
+            remarksChanged = true
+            persistLibraryPreferences()
+        }
+
+        repairStates[noteKey] = .succeeded
+        if noteChanged || remarksChanged {
+            bumpLibraryRevision()
+        }
+        if noteChanged || tasksChanged {
+            persistNotes()
+        }
+        if injectedSession == nil, let avatarURL = updated.metadata.avatarURL {
+            Task { _ = await AuthorAvatarStore.shared.imageData(for: avatarURL) }
+        }
+        return (noteChanged || tasksChanged || remarksChanged) ? .updated : .unchanged
+    }
+
+    private func matchingTasks(for note: StoredNote) -> [DownloadTaskRecord] {
+        tasks.filter { task in
+            if task.noteKey == note.id { return true }
+            if let noteID = note.noteID, !noteID.isEmpty, task.resolvedNote?.noteID == noteID { return true }
+            if !note.canonicalURL.isEmpty, XHSURLDetector.linksMatch(task.normalizedURL, note.canonicalURL) { return true }
+            return false
+        }
+    }
+
+    private func candidateMetadataURLs(for note: StoredNote, downloader: XHSDownloader) -> (candidates: [String], noteID: String?) {
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func append(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return }
+            if seen.insert(trimmed).inserted {
+                candidates.append(trimmed)
+            }
+        }
+
+        // 1. Short link from note.sourceLink or matching task's normalizedURL.
+        if let sourceLink = note.sourceLink, Self.isShortLink(sourceLink) {
+            append(sourceLink)
+        }
+        let linkedTasks = matchingTasks(for: note)
+        for task in linkedTasks where Self.isShortLink(task.normalizedURL) {
+            append(task.normalizedURL)
+        }
+
+        // 2. Canonical URL (plus non-short sourceLink if distinct).
+        append(note.canonicalURL)
+        if let sourceLink = note.sourceLink, !Self.isShortLink(sourceLink) {
+            append(sourceLink)
+        }
+
+        // 3. Canonical discovery/explore fallbacks when a 24-char note ID is known.
+        let resolvedNoteID = Self.extractRepairNoteID(for: note, linkedTasks: linkedTasks, downloader: downloader)
+        if let resolvedNoteID {
+            append("https://www.xiaohongshu.com/discovery/item/\(resolvedNoteID)")
+            append("https://www.xiaohongshu.com/explore/\(resolvedNoteID)")
+        }
+
+        return (candidates, resolvedNoteID)
+    }
+
+    private static func isShortLink(_ value: String) -> Bool {
+        guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = url.host?.lowercased() else { return false }
+        return host == "xhslink.com" || host.hasSuffix(".xhslink.com")
+            || host == "xhslink.cn" || host.hasSuffix(".xhslink.cn")
+    }
+
+    private static func mergeSourceLink(_ local: String?, _ incoming: String?) -> String? {
+        let validLocal = nonEmptyTrimmed(local)
+        let validIncoming = nonEmptyTrimmed(incoming)
+        if let validIncoming, isShortLink(validIncoming) { return validIncoming }
+        return validLocal ?? validIncoming
+    }
+
+    private static func hasAccessToken(_ raw: String) -> Bool {
+        guard let comps = URLComponents(string: raw) else { return false }
+        return comps.queryItems?.contains(where: { $0.name == "xsec_token" && !($0.value ?? "").isEmpty }) == true
+    }
+
+    private static func isValid24CharNoteID(_ value: String?) -> Bool {
+        guard let value, value.count == 24 else { return false }
+        return value.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
+    }
+
+    private static func extractRepairNoteID(for note: StoredNote, linkedTasks: [DownloadTaskRecord], downloader: XHSDownloader) -> String? {
+        if isValid24CharNoteID(note.noteID) { return note.noteID }
+        let urlsToInspect = [note.canonicalURL, note.sourceLink].compactMap { $0 } + linkedTasks.map(\.normalizedURL)
+        for raw in urlsToInspect {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let url = URL(string: trimmed), let id = XHSURLDetector.noteID(from: url), isValid24CharNoteID(id) {
+                return id
+            }
+            if let id = downloader.extractPostId(from: trimmed), isValid24CharNoteID(id) {
+                return id
+            }
+        }
+        return nil
+    }
+
+    private static func hasMeaningfulMetadataOrText(_ resolved: ResolvedNote) -> Bool {
+        let m = resolved.metadata
+        return nonEmptyTrimmed(m.userName) != nil
+            || nonEmptyTrimmed(m.userId) != nil
+            || m.avatarURL != nil
+            || m.publishedAt != nil
+            || m.profileURL != nil
+            || nonEmptyTrimmed(m.publishTime) != nil
+            || nonEmptyTrimmed(m.redId) != nil
+            || (m.topics?.isEmpty == false)
+            || !resolved.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !resolved.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func improvesCoreMetadata(of note: StoredNote, with refreshed: ResolvedNote) -> Bool {
+        let m = refreshed.metadata
+        if nonEmptyTrimmed(note.metadata.userName) == nil, nonEmptyTrimmed(m.userName) != nil { return true }
+        if nonEmptyTrimmed(note.metadata.userId) == nil, nonEmptyTrimmed(m.userId) != nil { return true }
+        if note.metadata.avatarURL == nil, m.avatarURL != nil { return true }
+        if note.metadata.publishedAt == nil, m.publishedAt != nil { return true }
+        if note.metadata.profileURL == nil, m.profileURL != nil { return true }
+        return false
+    }
+
+    private static func browserFallbackURL(for note: StoredNote, noteID: String?) -> URL? {
+        let canonical = note.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: canonical),
+           let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+           let host = url.host?.lowercased(),
+           WebSession.trusted(host) || isShortLink(canonical) {
+            return url
+        }
+        if let source = note.sourceLink?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = URL(string: source),
+           let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+           let host = url.host?.lowercased(),
+           WebSession.trusted(host) || isShortLink(source) {
+            return url
+        }
+        if let noteID, !noteID.isEmpty {
+            return URL(string: "https://www.xiaohongshu.com/explore/\(noteID)")
+        }
+        return nil
+    }
+
+    /// Repair a note that is missing its author or metadata, keyed by note identity.
+    func restoreMissingAuthor(noteKey: String) async {
+        guard !noteKey.hasPrefix("asset:"),
+              let note = note(forKey: noteKey),
+              note.needsMetadataRepair else { return }
+        let now = Date()
+        if let state = repairStates[noteKey] {
+            switch state {
+            case .running, .succeeded:
+                return
+            case .cooldown(let until):
+                if until > now { return }
+            case .queued:
+                break
+            }
+        }
+        _ = await refreshNoteMetadata(noteKey: noteKey)
     }
 
     private func updateNote(id: String, mutation: (inout StoredNote) -> Void) {
         guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
         mutation(&notes[index])
         notes[index].updatedAt = Date()
+        bumpLibraryRevision()
         persistNotes()
     }
 
     /// Repair records created before mobile `nickName` was supported, without
     /// downloading media again or substituting a recommended/signed-in author.
     func restoreMissingAuthor(_ id: UUID) async {
-        guard let old = task(for: id)?.resolvedNote, old.metadata.userName?.isEmpty != false,
+        guard let source = task(for: id),
+              let old = source.resolvedNote, old.metadata.userName?.isEmpty != false,
               old.noteID.count == 24, old.noteID.allSatisfy({ $0.isHexDigit }),
               authorRefreshes.insert(id).inserted else { return }
+        if injectedSession == nil {
+            await WebSession.shared.ensureSynchronized()
+        }
         do {
-            let source = task(for: id)
-            let active = source.map { downloader(for: $0) } ?? downloader
-            let naming = source.map { namingContext(for: $0, policy: $0.policy ?? settings.policy) }
+            let active = source.policy != nil ? downloader(for: source) : activeRepairDownloader()
+            let naming = namingContext(for: source, policy: source.policy ?? settings.policy)
             let refreshed = try await active.resolveNote(from: old.canonicalURL.absoluteString, naming: naming)
+            try Task.checkCancellation()
             guard refreshed.noteID == old.noteID, refreshed.metadata.userName?.isEmpty == false else { return }
             update(id) { record in
                 guard let current = record.resolvedNote, current.noteID == old.noteID else { return }
+                let merged = Self.mergeMetadata(current.metadata, refreshed.metadata)
                 record.resolvedNote = ResolvedNote(noteID: current.noteID, canonicalURL: current.canonicalURL,
-                    title: current.title, body: current.body, metadata: refreshed.metadata, media: current.media)
+                    title: current.title, body: current.body, metadata: merged, media: current.media)
             }
-            if let avatarURL = refreshed.metadata.avatarURL { _ = await AuthorAvatarStore.shared.imageData(for: avatarURL) }
+            if let noteKey = source.noteKey ?? notes.first(where: { $0.noteID == old.noteID })?.id {
+                _ = applyRefreshedMetadata(refreshed, toNoteKey: noteKey)
+            } else if injectedSession == nil, let avatarURL = refreshed.metadata.avatarURL {
+                Task { _ = await AuthorAvatarStore.shared.imageData(for: avatarURL) }
+            }
+        } catch is CancellationError {
+            authorRefreshes.remove(id)
         } catch {
+            if Task.isCancelled {
+                authorRefreshes.remove(id)
+            }
             // Keep the offline record. A future app launch can retry.
         }
     }
@@ -1343,12 +2231,16 @@ final class DownloadCoordinator: ObservableObject {
             tasks[index].reusedArchiveTextPaths?.removeAll { deletedPaths.contains(ArchiveGrant.normalizedPath($0)) }
             if tasks[index].reusedArchiveTextPaths?.isEmpty == true { tasks[index].reusedArchiveTextPaths = nil }
         }
+        var notesChanged = false
         for index in notes.indices {
+            let before = notes[index]
             notes[index].mediaAssets = remaining(notes[index].mediaAssets)
             notes[index].archiveTextPaths.removeAll { deletedPaths.contains(ArchiveGrant.normalizedPath($0)) }
             notes[index].reusedArchiveTextPaths?.removeAll { deletedPaths.contains(ArchiveGrant.normalizedPath($0)) }
             if notes[index].reusedArchiveTextPaths?.isEmpty == true { notes[index].reusedArchiveTextPaths = nil }
+            if notes[index] != before { notesChanged = true }
         }
+        if notesChanged { bumpLibraryRevision() }
         persistNotes()
     }
 
@@ -1534,6 +2426,7 @@ final class DownloadCoordinator: ObservableObject {
                 if !incoming.body.isEmpty { merged.body = incoming.body }
                 merged.metadata = Self.mergeMetadata(merged.metadata, incoming.metadata)
                 merged.mediaAssets = Self.mergeAssets(merged.mediaAssets, incoming.mediaAssets.filter { $0.localIdentifier != "file:" })
+                merged.sourceLink = Self.mergeSourceLink(merged.sourceLink, incoming.sourceLink)
                 merged.updatedAt = Date()
                 restoredNotes[index] = merged
                 summary.merged += 1
@@ -1603,6 +2496,7 @@ final class DownloadCoordinator: ObservableObject {
                     if !projected.body.isEmpty { note.body = projected.body }
                     note.metadata = Self.mergeMetadata(note.metadata, projected.metadata)
                     note.mediaAssets = Self.mergeAssets(note.mediaAssets, projected.mediaAssets)
+                    note.sourceLink = Self.mergeSourceLink(note.sourceLink, projected.sourceLink)
                     restoredNotes[noteIndex] = note
                 } else { restoredNotes.insert(projected, at: 0) }
             }
@@ -1614,6 +2508,7 @@ final class DownloadCoordinator: ObservableObject {
             notes = Self.reconcileRestore(original: originalNotes, restored: restoredNotes, current: notes)
             noteRevision += 1
             if notes == restoredNotes { savedNoteRevision = noteRevision }
+            bumpLibraryRevision()
             ArchiveAccess.shared.register(notes.flatMap { $0.archiveGrants ?? [] })
         }
         do {
@@ -1647,6 +2542,7 @@ final class DownloadCoordinator: ObservableObject {
         if let settings = document.settings {
             applyBackupSettings(settings)
         }
+        bumpLibraryRevision()
         persistLibraryPreferences()
     }
 
@@ -1660,13 +2556,30 @@ final class DownloadCoordinator: ObservableObject {
         return additions + current.map { item in before[item.id] == item ? (after[item.id] ?? item) : item }
     }
 
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func preferredString(_ incoming: String?, fallback local: String?) -> String? {
+        if let value = incoming, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return value
+        }
+        if let value = local, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return value
+        }
+        return nil
+    }
+
     private static func mergeMetadata(_ local: NoteMetadata, _ incoming: NoteMetadata) -> NoteMetadata {
         var result = local
-        result.userName = incoming.userName?.isEmpty == false ? incoming.userName : local.userName
-        result.userId = incoming.userId ?? local.userId
-        result.title = incoming.title ?? local.title
-        result.publishTime = incoming.publishTime ?? local.publishTime
-        result.redId = incoming.redId ?? local.redId
+        result.userName = preferredString(incoming.userName, fallback: local.userName)
+        result.userId = preferredString(incoming.userId, fallback: local.userId)
+        result.title = preferredString(incoming.title, fallback: local.title)
+        result.publishTime = preferredString(incoming.publishTime, fallback: local.publishTime)
+        result.redId = preferredString(incoming.redId, fallback: local.redId)
         result.avatarURL = incoming.avatarURL ?? local.avatarURL
         result.topics = (incoming.topics?.isEmpty == false ? incoming.topics : local.topics)
         result.publishedAt = incoming.publishedAt ?? local.publishedAt
@@ -1824,8 +2737,12 @@ final class DownloadCoordinator: ObservableObject {
             update(taskID) { $0.phase = TaskPhase.transferring.rawValue }
             try await downloadAndSave(media, taskID: taskID, taskDownloader: taskDownloader)
         } catch is CancellationError {
-            // Pause/delete set the final state before cancellation. The old job
-            // must exit before the scheduler or retry may launch another one.
+            // Pause/delete set the final state before cancellation. Persist any
+            // media already saved before cancellation so the note never splits
+            // from its Photos assets, and exit before retry launches a new job.
+            if !deletingTaskIDs.contains(taskID), self.task(for: taskID)?.mediaAssets.isEmpty == false {
+                syncNote(for: taskID, refreshContent: false)
+            }
         } catch {
             guard self.task(for: taskID)?.status == .downloading else { return }
             update(taskID) { record in
@@ -2010,6 +2927,7 @@ final class DownloadCoordinator: ObservableObject {
             if !reusedFiles.isEmpty { record.reusedFilesPaths = reusedFiles }
             task.mediaAssets.append(record)
         }
+        syncNote(for: taskID, refreshContent: false)
     }
 
     /// Files-only saves have no Photos asset. The record keeps the archived
@@ -2036,6 +2954,7 @@ final class DownloadCoordinator: ObservableObject {
             record.isLive = isLive
             task.mediaAssets.append(record)
         }
+        syncNote(for: taskID, refreshContent: false)
     }
 
     /// Writes archive paths onto an existing media record. Used when the Files
@@ -2058,6 +2977,7 @@ final class DownloadCoordinator: ObservableObject {
                 task.mediaAssets[index].reusedFilesPaths = Array(reused).sorted()
             }
         }
+        syncNote(for: taskID, refreshContent: false)
     }
 
     private func downloadAndSave(_ media: [RemoteMedia], taskID: UUID, taskDownloader: XHSDownloader) async throws {

@@ -55,13 +55,13 @@ struct NoteFeedCardFooter: View {
     let liked: Bool
     let isSelecting: Bool
     var isNearViewport: Bool = true
+    var authorID: String? = nil
     var authorProfileURL: URL? = nil
     var noteID: String = ""
     var onOpen: (() -> Void)? = nil
     var onLike: (() -> Void)? = nil
 
     @ScaledMetric(relativeTo: .caption2) private var authorSize: CGFloat = 11
-    @Environment(\.openURL) private var openURL
 
     private var isInteractive: Bool { onOpen != nil || onLike != nil }
 
@@ -70,7 +70,10 @@ struct NoteFeedCardFooter: View {
             if isInteractive {
                 Button {
                     if isSelecting { onOpen?() }
-                    else if let profileURL = authorProfileURL { AppFeedback.play(.navigation); openURL(profileURL) }
+                    else if let profileURL = authorProfileURL {
+                        AppFeedback.play(.navigation)
+                        XHSAppLink.openAuthor(userID: authorID, profileURL: profileURL)
+                    }
                 } label: {
                     authorLabel
                 }
@@ -122,6 +125,7 @@ struct NoteFeedCard: View {
     let loading: Bool
     let previewRevision: Int
     var isNearViewport: Bool = true
+    var displayAuthor: String? = nil
     let namespace: Namespace.ID
     @ObservedObject var heroGeometry: NoteHeroGeometry
     let onOpen: () -> Void
@@ -132,12 +136,13 @@ struct NoteFeedCard: View {
     private var cardIdentifier: String { note.cover?.id ?? note.id }
 
     var body: some View {
+        let shownAuthor = displayAuthor ?? note.author
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack {
                         if let cover = note.cover {
-                            PhotoAssetThumbnail(localIdentifier: cover.id, isActive: isNearViewport, targetPixelSize: 720)
+                            PhotoAssetThumbnail(localIdentifier: cover.id, isActive: isNearViewport)
                                 .id(previewRevision)
                                 .allowsHitTesting(false)
                                 .frame(width: width, height: width / note.coverRatio)
@@ -201,15 +206,16 @@ struct NoteFeedCard: View {
             .opacity(heroGeometry.concealedContentID == note.id ? 0 : 1)
             .animation(nil, value: heroGeometry.concealedContentID)
             .accessibilityIdentifier("library-item-\(cardIdentifier)")
-            .accessibilityLabel(note.title.isEmpty ? note.author : note.title)
+            .accessibilityLabel(note.title.isEmpty ? shownAuthor : note.title)
             .accessibilityValue(isSelecting && selected ? L10n.text("library.selected") : "")
             .accessibilityAddTraits(isSelecting && selected ? .isSelected : [])
             NoteFeedCardFooter(
-                author: note.author,
+                author: shownAuthor,
                 avatarURL: note.avatarURL,
                 liked: liked,
                 isSelecting: isSelecting,
                 isNearViewport: isNearViewport,
+                authorID: note.authorID,
                 authorProfileURL: note.authorProfileURL,
                 noteID: note.id,
                 onOpen: onOpen,
@@ -305,8 +311,11 @@ struct NoteReaderView: View {
     let onDelete: (Set<String>) async throws -> Void
     let onCopy: (String) -> Void
     let onTopic: (String) -> Void
+    let heroMatchByMediaID: Bool
+    let onSelectedMediaChange: ((String) -> Void)?
     @State private var media: [LibraryMedia]
     @State private var selected: String
+    private let initialBridgeMediaID: String
     @StateObject private var presentation = MediaPresentation()
     @StateObject private var imageGeometry = NoteHeroGeometry()
     @StateObject private var viewerGeometry = NoteHeroGeometry()
@@ -314,28 +323,76 @@ struct NoteReaderView: View {
     @State private var deletion = Set<String>()
     @State private var showsDeletion = false
     @State private var busy = false
+    @State private var isRefreshingMetadata = false
     @State private var errorMessage: String?
+    @State private var browserCaptureURL: URL?
+    @State private var browserSheetItem: BrowserCaptureSheetItem?
+    @State private var pendingMetadataNotice: String?
     @State private var share: MediaShareFiles?
     @State private var shareDirectory: URL?
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
     @ScaledMetric(relativeTo: .title3) private var titleSize: CGFloat = 20
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 16
-    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct BrowserCaptureSheetItem: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    private var displayedAuthor: String {
+        note.displayAuthor(remark: coordinator.remark(for: note.authorKey))
+    }
+
+    private var authorSubtitle: String? {
+        var parts: [String] = []
+        if displayedAuthor != note.author, !note.author.isEmpty {
+            parts.append(note.author)
+        }
+        if let redID = note.authorRedID, !redID.isEmpty {
+            parts.append(L10n.format("feed.author.id", redID))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 
     @MainActor
     init(note: LibraryNote, initialImage: UIImage, coordinator: DownloadCoordinator,
          namespace: Namespace.ID, heroGeometry: NoteHeroGeometry, onClose: @escaping () -> Void,
          onDelete: @escaping (Set<String>) async throws -> Void, onCopy: @escaping (String) -> Void,
-         onTopic: @escaping (String) -> Void) {
+         onTopic: @escaping (String) -> Void,
+         initialSelectedID: String? = nil,
+         heroMatchByMediaID: Bool = false,
+         onSelectedMediaChange: ((String) -> Void)? = nil) {
         self.note = note; self.initialImage = initialImage; self.coordinator = coordinator
         self.namespace = namespace; self.onDelete = onDelete; self.onCopy = onCopy; self.onTopic = onTopic
         self.heroGeometry = heroGeometry; self.onClose = onClose
-        let initialSelected = note.cover?.id ?? ""
+        self.heroMatchByMediaID = heroMatchByMediaID
+        self.onSelectedMediaChange = onSelectedMediaChange
+        let resolvedInitial: String
+        if let initialSelectedID, note.media.contains(where: { $0.id == initialSelectedID }) {
+            resolvedInitial = initialSelectedID
+        } else {
+            resolvedInitial = note.cover?.id ?? ""
+        }
+        self.initialBridgeMediaID = resolvedInitial
         _media = State(initialValue: note.media)
-        _selected = State(initialValue: initialSelected)
-        heroGeometry.canPageBackward = (note.media.firstIndex { $0.id == initialSelected } ?? 0) > 0
+        _selected = State(initialValue: resolvedInitial)
+        heroGeometry.canPageBackward = (note.media.firstIndex { $0.id == resolvedInitial } ?? 0) > 0
+    }
+
+    private var activeHeroID: String {
+        heroMatchByMediaID ? (selected.isEmpty ? note.id : selected) : note.id
+    }
+
+    private func preloadSurroundingMedia(for currentID: String) {
+        guard !currentID.isEmpty else { return }
+        var ids = [currentID]
+        if let index = media.firstIndex(where: { $0.id == currentID }) {
+            if index + 1 < media.count { ids.append(media[index + 1].id) }
+            if index - 1 >= 0 { ids.append(media[index - 1].id) }
+        }
+        MediaPreviewImages.shared.preload(identifiers: ids)
     }
 
     var body: some View {
@@ -344,23 +401,23 @@ struct NoteReaderView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if media.isEmpty {
                         TextOnlyHero(note: note, width: geometry.size.width)
-                            .modifier(NoteHeroFrame(geometry: heroGeometry, role: "image", id: note.id))
-                            .modifier(NoteHeroFrame(geometry: heroGeometry, role: "viewport", id: note.id))
+                            .modifier(NoteHeroFrame(geometry: heroGeometry, role: "image", id: activeHeroID))
+                            .modifier(NoteHeroFrame(geometry: heroGeometry, role: "viewport", id: activeHeroID))
                     } else {
                         let height = min(geometry.size.width / note.coverRatio, geometry.size.height * 0.78)
                         TabView(selection: $selected) {
                             ForEach(media) { item in
-                                PhotosMediaView(identifier: item.id, initialImage: item.id == note.cover?.id ? initialImage : nil,
+                                PhotosMediaView(identifier: item.id, initialImage: item.id == initialBridgeMediaID ? initialImage : nil,
                                                 active: selected == item.id, zoomTrigger: 0, backgroundColor: .systemBackground,
                                                 onOpen: { openImage(item.id) },
                                                 canvasIdentifier: "note-media-canvas-\(item.id)", heroGeometry: imageGeometry,
-                                                cardGeometry: heroGeometry, cardID: note.id)
+                                                cardGeometry: heroGeometry, cardID: heroMatchByMediaID ? item.id : note.id)
                                     .tag(item.id)
                             }
                         }
                         .tabViewStyle(.page(indexDisplayMode: .never))
                         .frame(height: max(180, height))
-                        .modifier(NoteHeroFrame(geometry: heroGeometry, role: "viewport", id: note.id))
+                        .modifier(NoteHeroFrame(geometry: heroGeometry, role: "viewport", id: activeHeroID))
                         .modifier(NoteHeroFrame(geometry: imageGeometry, role: "viewport", id: selected))
                         .overlay(alignment: .topTrailing) {
                             if media.count > 1 {
@@ -435,26 +492,40 @@ struct NoteReaderView: View {
                 .padding(.bottom, 20)
             }
             .accessibilityIdentifier("note-reader-scroll")
-            .modifier(NoteHeroFrame(geometry: heroGeometry, role: "scroll", id: note.id))
+            .modifier(NoteHeroFrame(geometry: heroGeometry, role: "scroll", id: activeHeroID))
             .modifier(NoteHeroFrame(geometry: imageGeometry, role: "scroll", id: selected))
             .background(Color(uiColor: .systemBackground))
         }
         .xhsSafeAreaBar(edge: .top, spacing: 0) {
             authorBar
-                .modifier(NoteHeroFrame(geometry: heroGeometry, role: "topBar", id: note.id))
+                .modifier(NoteHeroFrame(geometry: heroGeometry, role: "topBar", id: activeHeroID))
                 .modifier(NoteHeroFrame(geometry: imageGeometry, role: "topBar", id: selected))
                 .background { readerBarScrim(edge: .top) }
         }
         .xhsSafeAreaBar(edge: .bottom, spacing: 0) {
             actionBar
-                .modifier(NoteHeroFrame(geometry: heroGeometry, role: "bottomBar", id: note.id))
+                .modifier(NoteHeroFrame(geometry: heroGeometry, role: "bottomBar", id: activeHeroID))
                 .modifier(NoteHeroFrame(geometry: imageGeometry, role: "bottomBar", id: selected))
                 .background { readerBarScrim(edge: .bottom) }
         }
         .background(Color(uiColor: .systemBackground))
-        .onAppear { syncPagerState() }
-        .onChange(of: selected) { _, _ in
+        .onAppear {
             syncPagerState()
+            preloadSurroundingMedia(for: selected)
+        }
+        .onChange(of: note.media) { _, newMedia in
+            guard media != newMedia else { return }
+            media = newMedia
+            if !newMedia.contains(where: { $0.id == selected }) {
+                selected = newMedia.first?.id ?? ""
+            }
+            syncPagerState()
+            preloadSurroundingMedia(for: selected)
+        }
+        .onChange(of: selected) { _, newID in
+            syncPagerState()
+            preloadSurroundingMedia(for: newID)
+            onSelectedMediaChange?(newID)
             if presentation.selection == nil { AppFeedback.play(.selection) }
         }
         .onChange(of: media.count) { _, _ in syncPagerState() }
@@ -493,6 +564,43 @@ struct NoteReaderView: View {
                 Button(L10n.text("common.cancel"), role: .cancel) {}
             } else { Button(L10n.text("common.ok"), role: .cancel) {} }
         } message: { Text(showsDeletion ? L10n.text("library.delete.message") : errorMessage ?? "") }
+        .alert(L10n.text("common.notice"), isPresented: Binding(
+            get: { browserCaptureURL != nil },
+            set: { if !$0 { browserCaptureURL = nil } }
+        )) {
+            Button(L10n.text("library.metadata.open_browser")) {
+                if let url = browserCaptureURL {
+                    browserCaptureURL = nil
+                    browserSheetItem = BrowserCaptureSheetItem(url: url)
+                    AppFeedback.play(.navigation)
+                }
+            }
+            Button(L10n.text("common.cancel"), role: .cancel) { browserCaptureURL = nil }
+        } message: {
+            Text(L10n.text("library.metadata.needs_browser"))
+        }
+        .sheet(item: $browserSheetItem, onDismiss: {
+            if let notice = pendingMetadataNotice {
+                pendingMetadataNotice = nil
+                errorMessage = notice
+            }
+        }) { item in
+            BrowserView(
+                settings: coordinator.settings,
+                initialURL: item.url,
+                onImport: { _, _ in },
+                onCaptureMetadata: { payload in
+                    let applied = coordinator.applyBrowserNoteMetadata(payload, toNoteKey: note.id)
+                    browserSheetItem = nil
+                    if applied {
+                        AppFeedback.play(.success)
+                    } else {
+                        AppFeedback.play(.warning)
+                        pendingMetadataNotice = L10n.text("library.metadata.up_to_date")
+                    }
+                }
+            )
+        }
         .sheet(item: $share, onDismiss: {
             if let shareDirectory { try? FileManager.default.removeItem(at: shareDirectory) }
             shareDirectory = nil
@@ -534,14 +642,17 @@ struct NoteReaderView: View {
                 .buttonStyle(.xhsGlass)
                 .accessibilityLabel(L10n.text("common.done")).accessibilityIdentifier("note-close")
                 Button {
-                    if let profileURL = note.authorProfileURL { AppFeedback.play(.navigation); openURL(profileURL) }
+                    if let profileURL = note.authorProfileURL {
+                        AppFeedback.play(.navigation)
+                        XHSAppLink.openAuthor(userID: note.authorID, profileURL: profileURL)
+                    }
                 } label: {
                     HStack(spacing: 8) {
-                        NoteAuthorAvatar(name: note.author, url: note.avatarURL, size: 32)
+                        NoteAuthorAvatar(name: displayedAuthor, url: note.avatarURL, size: 32)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(note.author).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                            if let redID = note.authorRedID, !redID.isEmpty {
-                                Text(L10n.format("feed.author.id", redID)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                            Text(displayedAuthor).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                            if let subtitle = authorSubtitle {
+                                Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                     }
@@ -554,7 +665,10 @@ struct NoteReaderView: View {
                 .accessibilityValue(note.authorProfileURL?.absoluteString ?? "")
                 Spacer(minLength: 4)
                 if let sourceURL = note.sourceURL {
-                    Button { AppFeedback.play(.navigation); openURL(sourceURL) } label: {
+                    Button {
+                        AppFeedback.play(.navigation)
+                        XHSAppLink.openNote(noteID: note.noteID, sourceURL: sourceURL)
+                    } label: {
                         Text(L10n.text("feed.source")).font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -566,6 +680,12 @@ struct NoteReaderView: View {
                     .accessibilityIdentifier("note-source")
                 }
                 Menu {
+                    if note.sourceURL != nil && !note.id.hasPrefix("asset:") {
+                        Button { refreshMetadata() } label: {
+                            Label(L10n.text("library.note.refresh_metadata"), systemImage: "arrow.clockwise")
+                        }
+                        .disabled(isRefreshingMetadata)
+                    }
                     Button { copyCaption() } label: { Label(L10n.text("action.copy_caption"), systemImage: "doc.on.doc") }
                         .disabled(note.body.isEmpty)
                     Button { export() } label: { Label(L10n.text("library.share"), systemImage: "square.and.arrow.up") }
@@ -578,8 +698,15 @@ struct NoteReaderView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "ellipsis").font(.system(size: 18, weight: .semibold))
-                        .frame(width: 44, height: 44).contentShape(Circle())
+                    Group {
+                        if isRefreshingMetadata {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "ellipsis").font(.system(size: 18, weight: .semibold))
+                        }
+                    }
+                    .frame(width: 44, height: 44).contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .xhsGlass(interactive: true, in: Circle())
@@ -691,6 +818,30 @@ struct NoteReaderView: View {
         }
         else if !media.contains(where: { $0.id == selected }) { selected = media[0].id }
     }
+    private func refreshMetadata() {
+        guard !isRefreshingMetadata else { return }
+        isRefreshingMetadata = true
+        AppFeedback.play(.navigation)
+        let noteKey = note.id
+        Task {
+            defer { isRefreshingMetadata = false }
+            let outcome = await coordinator.refreshNoteMetadata(noteKey: noteKey)
+            switch outcome {
+            case .updated:
+                AppFeedback.play(.success)
+            case .unchanged:
+                AppFeedback.play(.confirmation)
+                errorMessage = L10n.text("library.metadata.up_to_date")
+            case .needsBrowser(let url):
+                AppFeedback.play(.warning)
+                browserCaptureURL = url
+            case .failed(let message):
+                AppFeedback.play(.error)
+                errorMessage = message
+            }
+        }
+    }
+
     private func export() {
         busy = true; AppFeedback.play(.navigation)
         Task {

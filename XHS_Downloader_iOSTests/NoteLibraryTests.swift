@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import SwiftUI
+import Photos
 import ImageIO
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
@@ -940,6 +941,814 @@ struct NoteLibraryTests {
         #expect(saved.title == task.title && saved.status == .completed && saved.savedCount == 1)
         #expect(saved.resolvedNote?.body == "原来的正文")
     }
+
+    @Test @MainActor func mediaThumbnailCacheStoresLooksUpRemovesAndClears() {
+        let cache = MediaThumbnailCache()
+        let imgA = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 60)).image { _ in }
+        let imgB = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 80)).image { _ in }
+        #expect(cache.image(for: "a") == nil)
+        cache.insert(imgA, for: "a")
+        cache.insert(imgB, for: "b")
+        #expect(cache.image(for: "a") === imgA)
+        #expect(cache.image(for: "b") === imgB)
+        cache.remove(identifiers: ["a"])
+        #expect(cache.image(for: "a") == nil)
+        #expect(cache.image(for: "b") === imgB)
+        cache.removeAll()
+        #expect(cache.image(for: "b") == nil)
+    }
+
+    @Test @MainActor func mediaPresentationOpensInstantlyFromThumbnailCacheWithoutLoadingIndicator() {
+        let id = "thumb-hit-\(UUID().uuidString)"
+        let fallbackID = "fallback-hit-\(UUID().uuidString)"
+        defer {
+            MediaThumbnailCache.shared.remove(identifiers: [id, fallbackID])
+            MediaPreviewImages.shared.remove(identifiers: [id, fallbackID])
+        }
+        let thumb = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).image { _ in }
+        let fallback = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 48)).image { _ in }
+        MediaThumbnailCache.shared.insert(thumb, for: id)
+
+        let presentation = MediaPresentation(loadingIndicatorDelay: .zero)
+        presentation.open(id, identifiers: [id], sourceKey: "note-card-1")
+        #expect(presentation.selection?.id == id)
+        #expect(presentation.selection?.image === thumb)
+        #expect(presentation.loadingIdentifier == nil)
+        #expect(presentation.loadingSourceKey == nil)
+
+        presentation.selection = nil
+        presentation.open(fallbackID, identifiers: [fallbackID], sourceKey: "note-card-2", fallbackImage: fallback)
+        #expect(presentation.selection?.id == fallbackID)
+        #expect(presentation.selection?.image === fallback)
+        #expect(presentation.loadingIdentifier == nil)
+        #expect(presentation.loadingSourceKey == nil)
+    }
+
+    @Test @MainActor func mediaPresentationDelaysLoadingIndicatorOnMissAndClearsOnCancelOrCompletion() async throws {
+        let fastID = "file:/tmp/nonexistent-fast-\(UUID().uuidString).heic"
+        let slowID = "file:/tmp/nonexistent-slow-\(UUID().uuidString).heic"
+        defer {
+            MediaThumbnailCache.shared.remove(identifiers: [fastID, slowID])
+            MediaPreviewImages.shared.remove(identifiers: [fastID, slowID])
+        }
+
+        // 1. Fast load completes before loadingIndicatorDelay: indicator never fires.
+        let fastImage = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 120)).image { _ in }
+        let fastPresentation = MediaPresentation(loadingIndicatorDelay: .milliseconds(250)) { _ in
+            try await Task.sleep(for: .milliseconds(15))
+            return fastImage
+        }
+        fastPresentation.open(fastID, identifiers: [fastID], sourceKey: "note-fast")
+        #expect(fastPresentation.loadingIdentifier == nil)
+        #expect(fastPresentation.loadingSourceKey == nil)
+        for _ in 0..<40 where fastPresentation.selection == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(fastPresentation.selection?.id == fastID)
+        #expect(fastPresentation.selection?.image === fastImage)
+        #expect(fastPresentation.loadingIdentifier == nil)
+        #expect(fastPresentation.loadingSourceKey == nil)
+        #expect(MediaPreviewImages.shared.image(for: fastID) === fastImage)
+
+        // 2. Slow miss reveals delayed indicator with distinct sourceKey, and cancel() cleans up.
+        let slowPresentation = MediaPresentation(loadingIndicatorDelay: .milliseconds(40)) { _ in
+            try await Task.sleep(for: .seconds(5))
+            return fastImage
+        }
+        slowPresentation.open(slowID, identifiers: [slowID], sourceKey: "note-slow")
+        #expect(slowPresentation.loadingIdentifier == nil)
+        #expect(slowPresentation.loadingSourceKey == nil)
+        for _ in 0..<30 where slowPresentation.loadingIdentifier == nil {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(slowPresentation.loadingIdentifier == slowID)
+        #expect(slowPresentation.loadingSourceKey == "note-slow")
+
+        slowPresentation.cancel()
+        #expect(slowPresentation.loadingIdentifier == nil)
+        #expect(slowPresentation.loadingSourceKey == nil)
+        #expect(slowPresentation.selection == nil)
+        #expect(slowPresentation.errorMessage == nil)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(slowPresentation.loadingIdentifier == nil)
+        #expect(slowPresentation.loadingSourceKey == nil)
+    }
+
+    @Test func requestPacerCancellationDoesNotLeakPacingSlots() async throws {
+        let pacer = RequestPacer()
+        let interval = 0.45
+        let start = ContinuousClock.now
+        try await pacer.wait(interval: interval)
+
+        // Launch 5 waiters that will queue/sleep behind the first turn, then cancel all 5.
+        // A broken pacer that advances `next` before sleep would push the next turn out by ~2.7s.
+        let cancelledTasks = (0..<5).map { _ in
+            Task {
+                try await pacer.wait(interval: interval)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        for task in cancelledTasks { task.cancel() }
+        for task in cancelledTasks {
+            await #expect(throws: CancellationError.self) {
+                try await task.value
+            }
+        }
+
+        // Subsequent uncancelled waiter must only wait the single interval from `start`,
+        // with zero leaked slots from the 5 cancelled tasks.
+        try await pacer.wait(interval: interval)
+        let elapsed = start.duration(to: .now)
+        #expect(elapsed < .milliseconds(1300))
+
+        // Zero interval returns immediately without touching pacing state.
+        let zeroStart = ContinuousClock.now
+        try await pacer.wait(interval: 0)
+        #expect(zeroStart.duration(to: .now) < .milliseconds(200))
+    }
+
+    @Test func libraryNoteAuthorKeyProfileURLAndDisplayAuthorRespectKnownAuthors() {
+        let unknown = LibraryNote(
+            id: "u1", title: "t", body: "", author: L10n.text("feed.author.unknown"),
+            avatarURL: nil, publishTime: nil, topics: [], sourceURL: nil, date: .now, media: [],
+            authorID: "should-ignore"
+        )
+        let saved = LibraryNote(
+            id: "u2", title: "t", body: "", author: L10n.text("feed.author.saved"),
+            avatarURL: nil, publishTime: nil, topics: [], sourceURL: nil, date: .now, media: []
+        )
+        let blank = LibraryNote(
+            id: "u3", title: "t", body: "", author: "   ",
+            avatarURL: nil, publishTime: nil, topics: [], sourceURL: nil, date: .now, media: []
+        )
+        #expect(!unknown.hasKnownAuthor && unknown.authorKey == nil)
+        #expect(!saved.hasKnownAuthor && saved.authorKey == nil)
+        #expect(!blank.hasKnownAuthor && blank.authorKey == nil)
+        #expect(unknown.displayAuthor(remark: "自定义备注") == L10n.text("feed.author.unknown"))
+        #expect(saved.displayAuthor(remark: "自定义备注") == L10n.text("feed.author.saved"))
+
+        let tokenizedProfile = URL(string: "https://www.xiaohongshu.com/user/profile/uid42?xsec_token=tok123&xsec_source=pc_note")!
+        let knownWithProfile = LibraryNote(
+            id: "k1", title: "t", body: "", author: "原名",
+            avatarURL: nil, publishTime: nil, topics: [], sourceURL: nil, date: .now, media: [],
+            authorID: "uid42", profileURL: tokenizedProfile
+        )
+        #expect(knownWithProfile.hasKnownAuthor)
+        #expect(knownWithProfile.authorKey == "uid42")
+        #expect(knownWithProfile.authorProfileURL == tokenizedProfile)
+        #expect(knownWithProfile.displayAuthor(remark: "  特别关注  ") == "特别关注")
+        #expect(knownWithProfile.displayAuthor(remark: "   ") == "原名")
+        #expect(knownWithProfile.displayAuthor(remark: nil) == "原名")
+
+        let knownFallback = LibraryNote(
+            id: "k2", title: "t", body: "", author: "仅昵称",
+            avatarURL: nil, publishTime: nil, topics: [], sourceURL: nil, date: .now, media: [],
+            authorID: "uid99"
+        )
+        #expect(knownFallback.authorProfileURL?.absoluteString == "https://www.xiaohongshu.com/user/profile/uid99")
+
+        // Verify NoteLibrary.notes(stored:media:) forwards profileURL.
+        var storedMeta = NoteMetadata(userName: "原名", userId: "uid42")
+        storedMeta.profileURL = tokenizedProfile
+        let stored = StoredNote(id: "note:k1", noteID: "6b0000000000000000000001",
+                                canonicalURL: "https://www.xiaohongshu.com/explore/6b0000000000000000000001",
+                                title: "t", body: "b", metadata: storedMeta)
+        let projected = NoteLibrary.notes(stored: [stored], media: []).first
+        #expect(projected?.profileURL == tokenizedProfile)
+        #expect(projected?.authorProfileURL == tokenizedProfile)
+    }
+
+    @Test @MainActor func storedNoteNeedsMetadataRepairAndLegacyMediaOnlyTaskMigrates() async throws {
+        var completeMeta = NoteMetadata(userName: "作者", userId: "uid1")
+        completeMeta.avatarURL = URL(string: "https://example.com/a.jpg")
+        completeMeta.publishedAt = Date(timeIntervalSince1970: 1700000000)
+        completeMeta.profileURL = URL(string: "https://www.xiaohongshu.com/user/profile/uid1")
+        let base = StoredNote(
+            id: "note:complete", noteID: "6b0000000000000000000002",
+            canonicalURL: "https://www.xiaohongshu.com/explore/6b0000000000000000000002",
+            title: "完整笔记", body: "正文", metadata: completeMeta
+        )
+        #expect(!base.needsMetadataRepair)
+
+        var missingUserName = base; missingUserName.metadata.userName = "  "
+        #expect(missingUserName.needsMetadataRepair)
+        var missingUserId = base; missingUserId.metadata.userId = ""
+        #expect(missingUserId.needsMetadataRepair)
+        var missingAvatar = base; missingAvatar.metadata.avatarURL = nil
+        #expect(missingAvatar.needsMetadataRepair)
+        var missingPublishedAt = base; missingPublishedAt.metadata.publishedAt = nil
+        #expect(missingPublishedAt.needsMetadataRepair)
+        var missingProfileURL = base; missingProfileURL.metadata.profileURL = nil
+        #expect(missingProfileURL.needsMetadataRepair)
+
+        // No usable URL, sourceLink, or 24-char noteID -> cannot repair.
+        let unaddressable = StoredNote(id: "note:none", noteID: "short", canonicalURL: "   ",
+                                       title: "", body: "", metadata: NoteMetadata())
+        #expect(!unaddressable.needsMetadataRepair)
+        let bySourceLink = StoredNote(id: "note:src", noteID: nil, canonicalURL: "",
+                                      title: "", body: "", metadata: NoteMetadata(),
+                                      sourceLink: "https://xhslink.com/a/abc123")
+        #expect(bySourceLink.needsMetadataRepair)
+        let byNoteID = StoredNote(id: "note:id", noteID: "6b0000000000000000000003", canonicalURL: "",
+                                  title: "", body: "", metadata: NoteMetadata())
+        #expect(byNoteID.needsMetadataRepair)
+
+        // Legacy media-only task (resolvedNote == nil, empty title/body, non-empty mediaAssets)
+        // must migrate into a repairable StoredNote instead of becoming an orphan asset card.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LegacyMig-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "NoteLibraryTests.LegacyMig.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var legacyTask = DownloadTaskRecord(sourceText: "https://xhslink.com/a/legacy99",
+                                            normalizedURL: "https://xhslink.com/a/legacy99",
+                                            title: "", noteText: "", status: .completed)
+        legacyTask.resolvedNote = nil
+        legacyTask.mediaAssets = [MediaAssetRecord(localIdentifier: "legacy-photo-1", fileName: "1.heic", isVideo: false)]
+        let store = DownloadTaskStore(fileURL: root.appendingPathComponent("tasks.json"))
+        try await store.save([legacyTask])
+
+        let coordinator = DownloadCoordinator(settings: AppSettings(defaults: defaults), store: store)
+        await coordinator.waitUntilLoaded()
+        let migrated = try #require(coordinator.notes.first)
+        #expect(coordinator.notes.count == 1)
+        #expect(migrated.canonicalURL == "https://xhslink.com/a/legacy99")
+        #expect(migrated.sourceLink == "https://xhslink.com/a/legacy99")
+        #expect(migrated.mediaAssets.map(\.localIdentifier) == ["legacy-photo-1"])
+        #expect(migrated.needsMetadataRepair)
+        let libraryNotes = NoteLibrary.notes(stored: coordinator.notes, media: [LibraryMedia(id: "legacy-photo-1")])
+        #expect(libraryNotes.count == 1)
+        #expect(!libraryNotes[0].id.hasPrefix("asset:"))
+        #expect(libraryNotes[0].sourceURL?.absoluteString == "https://xhslink.com/a/legacy99")
+    }
+
+    @Test func mobileSiblingUserAndExtendedAvatarKeysResolveMetadata() throws {
+        let html = """
+        <script>window.__INITIAL_STATE__={"noteData":{"data":{
+            "user":{"nickName":"移动端作者","userId":"uid-mobile-1","images":"//sns-avatar-qc.xhscdn.com/avatar/m.jpg"},
+            "noteData":{"noteId":"6c1111110000000011111111","title":"标题","publish_time":1735689600000,
+                        "imageList":[{"url":"https://example.com/pic.heic"}]}
+        }}};</script>
+        """
+        let note = try XHSDownloader().resolveNote(
+            html: html,
+            noteID: "6c1111110000000011111111",
+            canonicalURL: URL(string: "https://www.xiaohongshu.com/explore/6c1111110000000011111111")!
+        )
+        #expect(note.metadata.userName == "移动端作者")
+        #expect(note.metadata.userId == "uid-mobile-1")
+        #expect(note.metadata.avatarURL?.absoluteString == "https://sns-avatar-qc.xhscdn.com/avatar/m.jpg")
+        #expect(note.metadata.publishedAt != nil)
+        #expect(note.metadata.profileURL?.absoluteString == "https://www.xiaohongshu.com/user/profile/uid-mobile-1")
+    }
+
+    @Test @MainActor func metadataRepairFallsBackAcrossCandidatesMergesNonEmptyFieldsAndMigratesRemarks() async throws {
+        let noteID = "6d1111110000000011111111"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("RepairFallback-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "NoteLibraryTests.RepairFallback.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var policy = DownloadPolicy(); policy.requestInterval = 0; policy.save(defaults: defaults)
+
+        let requestedPaths = LockedBox<[String]>([])
+        MetadataRepairFixtureProtocol.register(noteID: noteID) { request in
+            let path = request.url?.path ?? ""
+            requestedPaths.withLock { $0.append(path) }
+            if path.contains("/explore/") {
+                return .immediate(.failure(URLError(.cannotConnectToHost)))
+            }
+            // /discovery/item/<id> returns empty userName/redId (must NOT overwrite local non-empty values)
+            // plus newly discovered userId, avatar, publish_time.
+            let html = """
+            <script>window.__INITIAL_STATE__={"note":{"noteId":"\(noteID)","title":"","desc":"补全正文","time":1735689600000,
+            "author":{"nickname":"","userId":"uid-migrated-99","redId":"   ","avatarUrl":"//sns-avatar-qc.xhscdn.com/avatar/new.jpg"},
+            "imageList":[{"url":"https://example.com/1.heic"}]}};</script>
+            """
+            return .immediate(.success((200, html)))
+        }
+        defer { MetadataRepairFixtureProtocol.unregister(noteID: noteID) }
+
+        let initialNote = StoredNote(
+            id: "note:\(noteID)", noteID: noteID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)",
+            title: "保留标题", body: "",
+            metadata: NoteMetadata(userName: "原昵称", userId: nil, title: "保留标题", publishTime: "25-01-01", redId: "origRed")
+        )
+        let taskStore = DownloadTaskStore(fileURL: root.appendingPathComponent("tasks.json"))
+        let noteStore = NoteStore(fileURL: root.appendingPathComponent("notes-v1.json"))
+        try await taskStore.save([])
+        try await noteStore.save([initialNote])
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MetadataRepairFixtureProtocol.self]
+        let coordinator = DownloadCoordinator(
+            settings: AppSettings(defaults: defaults),
+            store: taskStore,
+            noteStore: noteStore,
+            downloader: XHSDownloader(session: URLSession(configuration: config))
+        )
+        await coordinator.waitUntilLoaded()
+        coordinator.setRemark("常用备注", for: "原昵称")
+
+        let outcome = await coordinator.refreshNoteMetadata(noteKey: initialNote.id)
+        #expect(outcome == .updated)
+
+        let paths = requestedPaths.withLock { $0 }
+        #expect(paths.contains { $0.contains("/explore/\(noteID)") })
+        #expect(paths.contains { $0.contains("/discovery/item/\(noteID)") })
+
+        let updated = try #require(coordinator.notes.first { $0.id == initialNote.id })
+        // Empty "" / whitespace "   " from incoming payload must never overwrite valid local strings.
+        #expect(updated.metadata.userName == "原昵称")
+        #expect(updated.metadata.redId == "origRed")
+        #expect(updated.title == "保留标题")
+        #expect(updated.body == "补全正文")
+        #expect(updated.metadata.userId == "uid-migrated-99")
+        #expect(updated.metadata.avatarURL?.absoluteString == "https://sns-avatar-qc.xhscdn.com/avatar/new.jpg")
+        #expect(updated.metadata.publishedAt != nil)
+        #expect(updated.metadata.profileURL?.absoluteString == "https://www.xiaohongshu.com/user/profile/uid-migrated-99")
+        // Author remark must migrate from nickname key to newly discovered userId.
+        #expect(coordinator.remark(for: "uid-migrated-99") == "常用备注")
+        #expect(coordinator.remark(for: "原昵称") == nil)
+    }
+
+    @Test @MainActor func metadataRepairCancellationDoesNotBlockSubsequentRetry() async throws {
+        let noteID = "6e2222220000000022222222"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("RepairCancel-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "NoteLibraryTests.RepairCancel.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var policy = DownloadPolicy(); policy.requestInterval = 0; policy.save(defaults: defaults)
+
+        let (startedStream, startedContinuation) = AsyncStream<Void>.makeStream()
+        let attempts = LockedBox<Int>(0)
+        MetadataRepairFixtureProtocol.register(noteID: noteID) { _ in
+            let attempt = attempts.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                startedContinuation.yield()
+                startedContinuation.finish()
+                return .delayed(seconds: 5, response: .failure(URLError(.timedOut)))
+            }
+            let html = """
+            <script>window.__INITIAL_STATE__={"note":{"noteId":"\(noteID)","title":"重试成功",
+            "user":{"nickname":"恢复作者","userId":"uid-retry-1","avatar":"https://example.com/a.jpg"},
+            "time":1735689600000,"imageList":[{"url":"https://example.com/1.heic"}]}};</script>
+            """
+            return .immediate(.success((200, html)))
+        }
+        defer {
+            startedContinuation.finish()
+            MetadataRepairFixtureProtocol.unregister(noteID: noteID)
+        }
+
+        let initialNote = StoredNote(
+            id: "note:\(noteID)", noteID: noteID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)",
+            title: "", body: "", metadata: NoteMetadata()
+        )
+        let taskStore = DownloadTaskStore(fileURL: root.appendingPathComponent("tasks.json"))
+        let noteStore = NoteStore(fileURL: root.appendingPathComponent("notes-v1.json"))
+        try await taskStore.save([])
+        try await noteStore.save([initialNote])
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MetadataRepairFixtureProtocol.self]
+        let coordinator = DownloadCoordinator(
+            settings: AppSettings(defaults: defaults),
+            store: taskStore,
+            noteStore: noteStore,
+            downloader: XHSDownloader(session: URLSession(configuration: config))
+        )
+        coordinator.metadataRepairCooldown = 300
+        await coordinator.waitUntilLoaded()
+
+        // Cancel a refresh task MID-FLIGHT while repairStates[noteKey] == .running;
+        // CancellationError must reset state to idle (never cooldown).
+        let inFlight = Task { @MainActor in
+            await coordinator.refreshNoteMetadata(noteKey: initialNote.id)
+        }
+        var sawRequest = false
+        for await _ in startedStream {
+            sawRequest = true
+            break
+        }
+        #expect(sawRequest)
+        inFlight.cancel()
+        let cancelledOutcome = await inFlight.value
+        #expect(cancelledOutcome == .unchanged)
+
+        // restoreMissingAuthor(noteKey:) respects cooldown; if cancellation had poisoned state
+        // with cooldown or stuck `.running`, this retry would be silently skipped.
+        await coordinator.restoreMissingAuthor(noteKey: initialNote.id)
+        let repaired = try #require(coordinator.notes.first { $0.id == initialNote.id })
+        #expect(repaired.metadata.userName == "恢复作者")
+        #expect(repaired.metadata.userId == "uid-retry-1")
+    }
+
+    @Test @MainActor func applyBrowserNoteMetadataUpdatesInPlaceAndLibraryRevisionTracksOnlyLibraryChanges() async throws {
+        let noteID = "6f3333330000000033333333"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("BrowserApply-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "NoteLibraryTests.BrowserApply.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let canonicalURL = URL(string: "https://www.xiaohongshu.com/explore/\(noteID)")!
+        var task = DownloadTaskRecord(sourceText: canonicalURL.absoluteString,
+                                      normalizedURL: canonicalURL.absoluteString,
+                                      title: "已有标题", noteText: "已有正文", status: .completed)
+        task.noteKey = "note:\(noteID)"
+        task.resolvedNote = ResolvedNote(noteID: noteID, canonicalURL: canonicalURL, title: "已有标题",
+                                         body: "已有正文", metadata: NoteMetadata(), media: [])
+        let stored = StoredNote(id: "note:\(noteID)", noteID: noteID, canonicalURL: canonicalURL.absoluteString,
+                                title: "已有标题", body: "已有正文", metadata: NoteMetadata())
+        let taskStore = DownloadTaskStore(fileURL: root.appendingPathComponent("tasks.json"))
+        let noteStore = NoteStore(fileURL: root.appendingPathComponent("notes-v1.json"))
+        try await taskStore.save([task])
+        try await noteStore.save([stored])
+
+        let coordinator = DownloadCoordinator(settings: AppSettings(defaults: defaults),
+                                              store: taskStore, noteStore: noteStore)
+        await coordinator.waitUntilLoaded()
+
+        let rev0 = coordinator.libraryRevision
+        // Unrelated coordinator state must NOT bump libraryRevision.
+        coordinator.alertMessage = "unrelated"
+        coordinator.selectionState = nil
+        coordinator.enqueueMetadataRepair(noteKey: "asset:orphan")
+        #expect(coordinator.libraryRevision == rev0)
+
+        // Browser capture updates existing note + linked task in place without creating duplicate tasks.
+        let pageURL = URL(string: "https://www.xiaohongshu.com/explore/\(noteID)?xsec_token=tokXYZ&xsec_source=pc_feed")!
+        let payload = BrowserNotePayload(
+            note: [
+                "noteId": noteID,
+                "title": "新标题",
+                "desc": "新正文",
+                "time": 1735689600000,
+                "userInfo": [
+                    "nickName": "浏览器作者",
+                    "userId": "uid-browser-1",
+                    "images": "//example.com/browser-avatar.jpg"
+                ],
+                "imageList": [["url": "https://example.com/img.heic"]]
+            ],
+            comments: nil,
+            pageURL: pageURL,
+            noteID: noteID
+        )
+        let applied = coordinator.applyBrowserNoteMetadata(payload, toNoteKey: stored.id)
+        #expect(applied)
+        #expect(coordinator.tasks.count == 1)
+        #expect(coordinator.notes.count == 1)
+        let revAfterBrowser = coordinator.libraryRevision
+        #expect(revAfterBrowser > rev0)
+
+        let updatedNote = try #require(coordinator.notes.first)
+        #expect(updatedNote.metadata.userName == "浏览器作者")
+        #expect(updatedNote.metadata.userId == "uid-browser-1")
+        #expect(updatedNote.metadata.avatarURL?.absoluteString == "https://example.com/browser-avatar.jpg")
+        #expect(updatedNote.metadata.profileURL?.absoluteString == "https://www.xiaohongshu.com/user/profile/uid-browser-1?xsec_token=tokXYZ&xsec_source=pc_feed")
+        #expect(coordinator.tasks.first?.resolvedNote?.metadata.userName == "浏览器作者")
+
+        // Likes, remarks, and collections each bump libraryRevision.
+        coordinator.toggleLike(noteID: stored.id)
+        let revAfterLike = coordinator.libraryRevision
+        #expect(revAfterLike > revAfterBrowser)
+
+        coordinator.setRemark("好作者", for: "uid-browser-1")
+        let revAfterRemark = coordinator.libraryRevision
+        #expect(revAfterRemark > revAfterLike)
+        // Setting identical remark is a no-op and must not bump libraryRevision.
+        coordinator.setRemark("好作者", for: "uid-browser-1")
+        #expect(coordinator.libraryRevision == revAfterRemark)
+
+        let collection = try #require(coordinator.createCollection(named: "灵感"))
+        let revAfterCreate = coordinator.libraryRevision
+        #expect(revAfterCreate > revAfterRemark)
+
+        coordinator.setMembership([stored.id], in: collection.id, included: true)
+        let revAfterMember = coordinator.libraryRevision
+        #expect(revAfterMember > revAfterCreate)
+
+        coordinator.deleteCollection(collection.id)
+        #expect(coordinator.libraryRevision > revAfterMember)
+    }
+
+    @Test @MainActor func startupReconciliationBackfillsTaskMediaIntoExistingTextOnlyNote() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("note-split-backfill-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let noteID = "673f8c2a000000001e034b19"
+        let canonical = "https://www.xiaohongshu.com/explore/\(noteID)"
+        let storedTextOnly = StoredNote(
+            id: "note:\(noteID)",
+            noteID: noteID,
+            canonicalURL: canonical,
+            title: "(75/100) 滨崎茉幌",
+            body: "仍无法触及 那束光",
+            metadata: NoteMetadata(userName: "红伞伞&白杆杆", userId: "u-1"),
+            createdAt: Date(timeIntervalSince1970: 1790000000),
+            mediaAssets: []
+        )
+        let noteStore = NoteStore(fileURL: dir.appendingPathComponent("notes-v1.json"))
+        try await noteStore.save([storedTextOnly])
+
+        var task = DownloadTaskRecord(
+            sourceText: canonical,
+            normalizedURL: canonical,
+            title: "(75/100) 滨崎茉幌",
+            noteText: "仍无法触及 那束光",
+            status: .paused,
+            mediaAssets: [
+                MediaAssetRecord(localIdentifier: "PH-A1", fileName: "\(noteID)_01.heic", isVideo: false),
+                MediaAssetRecord(localIdentifier: "PH-A2", fileName: "\(noteID)_02.heic", isVideo: false)
+            ]
+        )
+        task.noteKey = "note:\(noteID)"
+        task.resolvedNote = ResolvedNote(
+            noteID: noteID,
+            canonicalURL: URL(string: canonical)!,
+            title: "(75/100) 滨崎茉幌",
+            body: "仍无法触及 那束光",
+            metadata: NoteMetadata(userName: "红伞伞&白杆杆", userId: "u-1"),
+            media: []
+        )
+        let taskStore = DownloadTaskStore(fileURL: dir.appendingPathComponent("tasks.json"))
+        try await taskStore.save([task])
+
+        let suite = "test.split.backfill.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coordinator = DownloadCoordinator(settings: AppSettings(defaults: defaults), store: taskStore, noteStore: noteStore)
+        await coordinator.waitUntilLoaded()
+
+        #expect(coordinator.notes.count == 1)
+        #expect(coordinator.notes.first?.mediaAssets.map(\.localIdentifier) == ["PH-A1", "PH-A2"])
+
+        let feed = NoteLibrary.notes(
+            stored: coordinator.notes,
+            media: [LibraryMedia(id: "PH-A1"), LibraryMedia(id: "PH-A2")]
+        )
+        #expect(feed.count == 1)
+        #expect(feed.first?.isTextOnly == false)
+        #expect(feed.first?.identifiers == ["PH-A1", "PH-A2"])
+    }
+
+    @Test @MainActor func startupReconciliationFoldsSplitURLAndNoteIDDuplicatesAndRemapsLikes() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("note-split-fold-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let noteID = "673f8c2a000000001e034b20"
+        let canonical = "https://www.xiaohongshu.com/explore/\(noteID)"
+        let urlKey = "url:\(canonical)"
+        let noteKey = "note:\(noteID)"
+
+        let splitMediaNote = StoredNote(
+            id: urlKey,
+            noteID: nil,
+            canonicalURL: canonical,
+            title: "",
+            body: "",
+            metadata: NoteMetadata(),
+            createdAt: Date(timeIntervalSince1970: 1790000000),
+            mediaAssets: [MediaAssetRecord(localIdentifier: "PH-B1", fileName: "\(noteID)_01.heic", isVideo: false)]
+        )
+        let splitTextNote = StoredNote(
+            id: noteKey,
+            noteID: noteID,
+            canonicalURL: canonical,
+            title: "(74/100) 琴平凪",
+            body: "もう長い間忘れている",
+            metadata: NoteMetadata(userName: "红伞伞&白杆杆", userId: "u-1"),
+            createdAt: Date(timeIntervalSince1970: 1790000010),
+            mediaAssets: []
+        )
+
+        let noteStore = NoteStore(fileURL: dir.appendingPathComponent("notes-v1.json"))
+        try await noteStore.save([splitMediaNote, splitTextNote])
+        let taskStore = DownloadTaskStore(fileURL: dir.appendingPathComponent("tasks.json"))
+        try await taskStore.save([])
+
+        let suite = "test.split.fold.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set([urlKey], forKey: "library.likedNotes")
+
+        let coordinator = DownloadCoordinator(settings: AppSettings(defaults: defaults), store: taskStore, noteStore: noteStore)
+        await coordinator.waitUntilLoaded()
+
+        #expect(coordinator.notes.count == 1)
+        let merged = try #require(coordinator.notes.first)
+        #expect(merged.id == noteKey)
+        #expect(merged.title == "(74/100) 琴平凪")
+        #expect(merged.mediaAssets.map(\.localIdentifier) == ["PH-B1"])
+        #expect(coordinator.likedNotes == [noteKey])
+    }
+
+    @Test func orphanPhotoReconcilerReattachesByNoteIDInSequenceOrder() {
+        let noteID = "673f8c2a000000001e034b21"
+        let note = StoredNote(
+            id: "note:\(noteID)",
+            noteID: noteID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)",
+            title: "(75/100) 滨崎茉幌",
+            body: "文案",
+            metadata: NoteMetadata(userName: "红伞伞&白杆杆"),
+            mediaAssets: []
+        )
+        let candidates = [
+            OrphanPhotoCandidate(localIdentifier: "PH-2", originalFilename: "\(noteID)_02.heic", pixelWidth: 1080, pixelHeight: 1440, isVideo: false, isLive: false, creationDate: Date(timeIntervalSince1970: 200)),
+            OrphanPhotoCandidate(localIdentifier: "PH-1", originalFilename: "\(noteID)_01.heic", pixelWidth: 1440, pixelHeight: 1080, isVideo: false, isLive: false, creationDate: Date(timeIntervalSince1970: 100)),
+            OrphanPhotoCandidate(localIdentifier: "PH-UNRELATED", originalFilename: "IMG_9999.JPG", pixelWidth: 1200, pixelHeight: 1600, isVideo: false, isLive: false, creationDate: Date(timeIntervalSince1970: 300))
+        ]
+        let result = NoteMediaReconciler.reconcile(
+            notes: [note],
+            candidates: candidates,
+            presentPhotoIDs: Set(candidates.map(\.localIdentifier)),
+            hiddenMediaIDs: []
+        )
+        #expect(result.healedNoteIDs == ["note:\(noteID)"])
+        #expect(result.notes.first?.mediaAssets.map(\.localIdentifier) == ["PH-1", "PH-2"])
+    }
+
+    @Test func orphanPhotoReconcilerRebindsStaleLocalIdentifiersByFileNameAndDimensions() {
+        let noteID = "673f8c2a000000001e034b22"
+        var oldRecord = MediaAssetRecord(
+            localIdentifier: "OLD-STALE-UUID/L0/001",
+            fileName: "\(noteID)_01.jpg",
+            isVideo: false,
+            pixelWidth: 1080,
+            pixelHeight: 1440
+        )
+        oldRecord.sourceMediaID = "slot-1"
+        let note = StoredNote(
+            id: "note:\(noteID)",
+            noteID: noteID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)",
+            title: "旧记录",
+            body: "内容",
+            metadata: NoteMetadata(userName: "作者"),
+            mediaAssets: [oldRecord]
+        )
+        let candidate = OrphanPhotoCandidate(
+            localIdentifier: "NEW-PHOTO-UUID/L0/001",
+            originalFilename: "\(noteID)_01.heic",
+            pixelWidth: 1080,
+            pixelHeight: 1440,
+            isVideo: false,
+            isLive: true,
+            creationDate: Date()
+        )
+        let result = NoteMediaReconciler.reconcile(
+            notes: [note],
+            candidates: [candidate],
+            presentPhotoIDs: ["NEW-PHOTO-UUID/L0/001"],
+            hiddenMediaIDs: []
+        )
+        #expect(result.healedNoteIDs == ["note:\(noteID)"])
+        #expect(result.notes.first?.mediaAssets.count == 1)
+        #expect(result.notes.first?.mediaAssets.first?.localIdentifier == "NEW-PHOTO-UUID/L0/001")
+        #expect(result.notes.first?.mediaAssets.first?.sourceMediaID == "slot-1")
+        #expect(result.notes.first?.mediaAssets.first?.isLive == true)
+    }
+
+    @Test func orphanPhotoReconcilerMatchesCustomTitleAndUniquePublishTimestamp() {
+        let pub1 = Date(timeIntervalSince1970: 1785000000)
+        let pub2 = Date(timeIntervalSince1970: 1786000000)
+        let noteCustom = StoredNote(
+            id: "note:673f8c2a000000001e034b23",
+            noteID: "673f8c2a000000001e034b23",
+            canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b23",
+            title: "(75/100) 滨崎茉幌",
+            body: "自定义命名笔记",
+            metadata: NoteMetadata(userName: "红伞伞&白杆杆", publishTime: "26-07-25", publishedAt: pub1),
+            mediaAssets: []
+        )
+        let notePubOnly = StoredNote(
+            id: "note:673f8c2a000000001e034b24",
+            noteID: "673f8c2a000000001e034b24",
+            canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b24",
+            title: "(74/100) 琴平凪",
+            body: "发布时间匹配笔记",
+            metadata: NoteMetadata(userName: "红伞伞&白杆杆", publishTime: "26-08-06", publishedAt: pub2),
+            mediaAssets: []
+        )
+        let candidates = [
+            OrphanPhotoCandidate(localIdentifier: "PH-CUSTOM-1", originalFilename: "(75_100)_滨崎茉幌_26-07-25_1790000000_01.heic", pixelWidth: 1080, pixelHeight: 1440, isVideo: false, isLive: false, creationDate: pub1.addingTimeInterval(500)),
+            OrphanPhotoCandidate(localIdentifier: "PH-PUB-1", originalFilename: "IMG_0042.HEIC", pixelWidth: 1080, pixelHeight: 1440, isVideo: false, isLive: false, creationDate: pub2.addingTimeInterval(0.4))
+        ]
+        let result = NoteMediaReconciler.reconcile(
+            notes: [noteCustom, notePubOnly],
+            candidates: candidates,
+            presentPhotoIDs: Set(candidates.map(\.localIdentifier)),
+            hiddenMediaIDs: []
+        )
+        #expect(result.healedNoteIDs == [noteCustom.id, notePubOnly.id])
+        #expect(result.notes[0].mediaAssets.map(\.localIdentifier) == ["PH-CUSTOM-1"])
+        #expect(result.notes[1].mediaAssets.map(\.localIdentifier) == ["PH-PUB-1"])
+    }
+
+    @Test func orphanPhotoReconcilerRespectsHiddenMediaAndInformationOnlyNotes() {
+        let noteID = "673f8c2a000000001e034b25"
+        let infoOnly = StoredNote(
+            id: "note:\(noteID)",
+            noteID: noteID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)",
+            title: "纯文案笔记",
+            body: "仅保存文案",
+            metadata: NoteMetadata(userName: "作者"),
+            mediaAssets: [],
+            informationOnly: true
+        )
+        let regularID = "673f8c2a000000001e034b26"
+        let regular = StoredNote(
+            id: "note:\(regularID)",
+            noteID: regularID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(regularID)",
+            title: "常规笔记",
+            body: "内容",
+            metadata: NoteMetadata(userName: "作者"),
+            mediaAssets: []
+        )
+        let candidates = [
+            OrphanPhotoCandidate(localIdentifier: "PH-INFO", originalFilename: "\(noteID)_01.heic", pixelWidth: 1080, pixelHeight: 1440, isVideo: false, isLive: false, creationDate: Date()),
+            OrphanPhotoCandidate(localIdentifier: "PH-HIDDEN", originalFilename: "\(regularID)_01.heic", pixelWidth: 1080, pixelHeight: 1440, isVideo: false, isLive: false, creationDate: Date())
+        ]
+        let result = NoteMediaReconciler.reconcile(
+            notes: [infoOnly, regular],
+            candidates: candidates,
+            presentPhotoIDs: Set(candidates.map(\.localIdentifier)),
+            hiddenMediaIDs: ["PH-HIDDEN"]
+        )
+        #expect(result.healedNoteIDs.isEmpty)
+        #expect(result.notes[0].mediaAssets.isEmpty)
+        #expect(result.notes[1].mediaAssets.isEmpty)
+    }
+
+    @Test @MainActor func coordinatorReconcileOrphanPhotosUpdatesNotesTasksAndPersists() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("note-orphan-reconcile-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let noteID = "673f8c2a000000001e034b27"
+        let canonical = "https://www.xiaohongshu.com/explore/\(noteID)"
+        let staleRecord = MediaAssetRecord(localIdentifier: "STALE-1", fileName: "\(noteID)_01.heic", isVideo: false, pixelWidth: 1000, pixelHeight: 1500)
+        let note = StoredNote(
+            id: "note:\(noteID)",
+            noteID: noteID,
+            canonicalURL: canonical,
+            title: "重连测试",
+            body: "文案",
+            metadata: NoteMetadata(userName: "作者"),
+            mediaAssets: [staleRecord]
+        )
+        var task = DownloadTaskRecord(
+            sourceText: canonical,
+            normalizedURL: canonical,
+            title: "重连测试",
+            noteText: "文案",
+            status: .completed,
+            mediaAssets: [staleRecord]
+        )
+        task.noteKey = note.id
+
+        let noteStore = NoteStore(fileURL: dir.appendingPathComponent("notes-v1.json"))
+        try await noteStore.save([note])
+        let taskStore = DownloadTaskStore(fileURL: dir.appendingPathComponent("tasks.json"))
+        try await taskStore.save([task])
+
+        let suite = "test.orphan.reconcile.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coordinator = DownloadCoordinator(settings: AppSettings(defaults: defaults), store: taskStore, noteStore: noteStore)
+        await coordinator.waitUntilLoaded()
+        let revBefore = coordinator.libraryRevision
+
+        let healed = coordinator.reconcileOrphanPhotos(
+            [OrphanPhotoCandidate(localIdentifier: "FRESH-1", originalFilename: "\(noteID)_01.heic", pixelWidth: 1000, pixelHeight: 1500, isVideo: false, isLive: false, creationDate: Date())],
+            presentPhotoIDs: ["FRESH-1"]
+        )
+        await coordinator.flushPersistence()
+
+        #expect(healed == 1)
+        #expect(coordinator.libraryRevision > revBefore)
+        #expect(coordinator.notes.first?.mediaAssets.map(\.localIdentifier) == ["FRESH-1"])
+        #expect(coordinator.tasks.first?.mediaAssets.map(\.localIdentifier) == ["FRESH-1"])
+
+        let reloaded = await noteStore.load()
+        #expect(reloaded.first?.mediaAssets.map(\.localIdentifier) == ["FRESH-1"])
+    }
 }
 
 private final class HeroMockPanTouch: UITouch {
@@ -1021,4 +1830,348 @@ private final class AuthorRepairFixtureProtocol: URLProtocol, @unchecked Sendabl
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func withLock<Result>(_ body: (inout Value) -> Result) -> Result {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+}
+
+private final class MetadataRepairFixtureProtocol: URLProtocol, @unchecked Sendable {
+    enum Action: @unchecked Sendable {
+        case immediate(Result<(Int, String), Error>)
+        case delayed(seconds: TimeInterval, response: Result<(Int, String), Error>)
+    }
+
+    private static let lock = NSLock()
+    private static var handlers: [String: @Sendable (URLRequest) -> Action] = [:]
+    private var workItem: DispatchWorkItem?
+    private var stopped = false
+
+    static func register(noteID: String, handler: @escaping @Sendable (URLRequest) -> Action) {
+        lock.lock()
+        handlers[noteID] = handler
+        lock.unlock()
+    }
+
+    static func unregister(noteID: String) {
+        lock.lock()
+        handlers.removeValue(forKey: noteID)
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let urlString = url.absoluteString
+        Self.lock.lock()
+        let handler = Self.handlers.first(where: { urlString.contains($0.key) })?.value
+        Self.lock.unlock()
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        switch handler(request) {
+        case .immediate(let result):
+            deliver(result, for: url)
+        case .delayed(let seconds, let result):
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.deliver(result, for: url)
+            }
+            workItem = item
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
+        }
+    }
+
+    private func deliver(_ result: Result<(Int, String), Error>, for url: URL) {
+        switch result {
+        case .success(let (status, html)):
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(html.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        case .failure(let error):
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {
+        stopped = true
+        workItem?.cancel()
+        workItem = nil
+    }
+}
+
+struct UXPolishAndDeepLinkTests {
+    @Test func authorAppURLBuildsDeepLinkAndPreservesXsecTokens() throws {
+        let profileURL = try #require(URL(
+            string: "https://www.xiaohongshu.com/user/profile/5f1234abcd5678ef90123456?xsec_token=AB123%3D&xsec_source=pc_note&ignored=1"
+        ))
+        let appURL = try #require(XHSAppLink.authorAppURL(userID: "5f1234abcd5678ef90123456", profileURL: profileURL))
+        let components = try #require(URLComponents(url: appURL, resolvingAgainstBaseURL: false))
+        #expect(components.scheme == "xhsdiscover")
+        #expect(components.host == "user")
+        #expect(components.path == "/5f1234abcd5678ef90123456")
+        let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(query["xsec_token"] == "AB123=")
+        #expect(query["xsec_source"] == "pc_note")
+        #expect(query["ignored"] == nil)
+    }
+
+    @Test func authorAppURLExtractsUserIDFromProfileURLWhenUserIDMissing() throws {
+        let profileURL = try #require(URL(string: "https://www.xiaohongshu.com/user/profile/author-fixture-1"))
+        let appURL = try #require(XHSAppLink.authorAppURL(userID: nil, profileURL: profileURL))
+        #expect(appURL.absoluteString == "xhsdiscover://user/author-fixture-1")
+        #expect(XHSAppLink.authorAppURL(userID: "  ", profileURL: nil) == nil)
+        #expect(XHSAppLink.authorAppURL(userID: "bad/id", profileURL: nil) == nil)
+        #expect(XHSAppLink.canonicalAuthorWebURL(userID: "author-fixture-1", profileURL: nil)?.absoluteString
+            == "https://www.xiaohongshu.com/user/profile/author-fixture-1")
+    }
+
+    @Test func noteAppURLConvertsExploreAndProfileNoteURLsWhileKeepingUniversalLinks() throws {
+        let explore = try #require(URL(
+            string: "https://www.xiaohongshu.com/explore/66821202000000001b01a005?xsec_token=tok123&xsec_source=pc_feed"
+        ))
+        let exploreDeep = try #require(XHSAppLink.noteAppURL(noteID: nil, sourceURL: explore))
+        #expect(exploreDeep.scheme == "xhsdiscover")
+        #expect(exploreDeep.host == "item")
+        #expect(exploreDeep.path == "/66821202000000001b01a005")
+        let query = URLComponents(url: exploreDeep, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(query.contains(where: { $0.name == "xsec_token" && $0.value == "tok123" }))
+        #expect(query.contains(where: { $0.name == "xsec_source" && $0.value == "pc_feed" }))
+
+        let profileNote = try #require(URL(
+            string: "https://www.xiaohongshu.com/user/profile/5f1234abcd/66821202000000001b01a005"
+        ))
+        #expect(XHSAppLink.noteAppURL(noteID: nil, sourceURL: profileNote)?.absoluteString
+            == "xhsdiscover://item/66821202000000001b01a005")
+
+        let discovery = try #require(URL(string: "https://www.xiaohongshu.com/discovery/item/66821202000000001b01a005"))
+        #expect(XHSAppLink.noteAppURL(noteID: "66821202000000001b01a005", sourceURL: discovery) == nil)
+
+        let shortLink = try #require(URL(string: "http://xhslink.com/n/7abcDEF123"))
+        #expect(XHSAppLink.noteAppURL(noteID: "66821202000000001b01a005", sourceURL: shortLink) == nil)
+    }
+
+    @Test @MainActor func appLinkOpenFallsBackToWebOnlyWhenDeepLinkFails() async throws {
+        let appURL = try #require(URL(string: "xhsdiscover://user/u123"))
+        let webURL = try #require(URL(string: "https://www.xiaohongshu.com/user/profile/u123"))
+
+        var openedOnSuccess: [URL] = []
+        XHSAppLink.open(appURL: appURL, fallback: webURL) { url, completion in
+            openedOnSuccess.append(url)
+            completion(true)
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(openedOnSuccess == [appURL])
+
+        var openedOnFailure: [URL] = []
+        XHSAppLink.open(appURL: appURL, fallback: webURL) { url, completion in
+            openedOnFailure.append(url)
+            completion(url != appURL)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(openedOnFailure == [appURL, webURL])
+
+        var openedDirectWeb: [URL] = []
+        XHSAppLink.open(appURL: nil, fallback: webURL) { url, completion in
+            openedDirectWeb.append(url)
+            completion(true)
+        }
+        #expect(openedDirectWeb == [webURL])
+    }
+
+    @Test func taskFocusDefaultsToNonZoomForOffscreenNavigation() {
+        let id = UUID()
+        let offscreen = TaskFocus(id: id)
+        #expect(!offscreen.animatedFromCard)
+        let cardTap = TaskFocus(id: id, animatedFromCard: true)
+        #expect(cardTap.animatedFromCard)
+    }
+
+    @Test @MainActor func mediaLibraryModelInitializesAuthorizationSynchronouslyWithoutPrompting() async {
+        let authorizedModel = MediaLibraryModel(authorizationStatusProvider: { .authorized })
+        #expect(authorizedModel.authorized)
+        #expect(!authorizedModel.hasLoaded)
+
+        let limitedModel = MediaLibraryModel(authorizationStatusProvider: { .limited })
+        #expect(limitedModel.authorized)
+        #expect(!limitedModel.hasLoaded)
+
+        let undeterminedModel = MediaLibraryModel(authorizationStatusProvider: { .notDetermined })
+        #expect(!undeterminedModel.authorized)
+        #expect(!undeterminedModel.hasLoaded)
+
+        let deniedModel = MediaLibraryModel(authorizationStatusProvider: { .denied })
+        #expect(!deniedModel.authorized)
+        #expect(!deniedModel.hasLoaded)
+
+        let coordinator = DownloadCoordinator(settings: AppSettings())
+        await undeterminedModel.prewarmIfAuthorized(coordinator: coordinator)
+        #expect(!undeterminedModel.authorized)
+        #expect(!undeterminedModel.hasLoaded)
+        #expect(undeterminedModel.assets.isEmpty)
+    }
+
+    @Test func mediaThumbnailSizingKeepsPortraitNotesRetinaSharpAndCapsLongEdges() {
+        // Standard Xiaohongshu 3:4 & 9:16 assets keep full 1080px width instead of
+        // being crushed horizontally into a 720x720 box.
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1440) == CGSize(width: 1080, height: 1440))
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1920) == CGSize(width: 1080, height: 1920))
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1080) == CGSize(width: 1080, height: 1080))
+
+        // Large 12MP portrait camera photos scale down to 1080x1440 for RAM safety.
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 3024, pixelHeight: 4032) == CGSize(width: 1080, height: 1440))
+
+        // Ultra-tall 1:3 comics cap the long edge at 2160 while staying wider than a 3x card.
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 3240) == CGSize(width: 720, height: 2160))
+
+        // Wide 16:9 landscape keeps at least 960px height.
+        let landscape = MediaThumbnailSizing.targetSize(pixelWidth: 1920, pixelHeight: 1080)
+        #expect(landscape.height == 960)
+        #expect(landscape.width == 1707)
+
+        // Small assets never upscale past their native dimensions.
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 400, pixelHeight: 500) == CGSize(width: 400, height: 500))
+    }
+
+    @Test func diskThumbnailCacheRoundTripsAndRemovesEntries() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DiskThumbTests-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = MediaDiskThumbnailCache(directory: dir, maxBytes: 1024 * 1024)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let sample = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400), format: format).image { ctx in
+            UIColor.systemPink.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
+        }
+
+        await cache.store(sample, for: "asset-1")
+        let loaded = try #require(await cache.image(for: "asset-1"))
+        #expect(loaded.cgImage?.width == 300)
+        #expect(loaded.cgImage?.height == 400)
+
+        await cache.remove(identifiers: ["asset-1"])
+        #expect(await cache.image(for: "asset-1") == nil)
+    }
+
+    @Test func taskDetailHeroBridgeSelectsVisibleImageStateDeterministically() {
+        let ordered = ["img-1", "img-2", "img-3", "img-4", "img-5"]
+
+        // Default on Files tab with cover visible -> bridges cover.
+        #expect(
+            TaskDetailHeroBridge.select(
+                isFilesSection: true,
+                orderedMediaIDs: ordered,
+                visibleMediaIDs: ["img-1", "img-2", "img-3"],
+                lastInteractedMediaID: nil
+            ) == .init(mediaID: "img-1", animatedFromTile: true)
+        )
+
+        // Recently inspected visible tile takes priority.
+        #expect(
+            TaskDetailHeroBridge.select(
+                isFilesSection: true,
+                orderedMediaIDs: ordered,
+                visibleMediaIDs: ["img-1", "img-2", "img-3"],
+                lastInteractedMediaID: "img-3"
+            ) == .init(mediaID: "img-3", animatedFromTile: true)
+        )
+
+        // Scrolled deep so cover and last-interacted are off-screen -> topmost visible tile.
+        #expect(
+            TaskDetailHeroBridge.select(
+                isFilesSection: true,
+                orderedMediaIDs: ordered,
+                visibleMediaIDs: ["img-4", "img-5"],
+                lastInteractedMediaID: "img-1"
+            ) == .init(mediaID: "img-4", animatedFromTile: true)
+        )
+
+        // Non-Files tab (Caption / Resources) -> opens cover without off-tab tile zoom.
+        #expect(
+            TaskDetailHeroBridge.select(
+                isFilesSection: false,
+                orderedMediaIDs: ordered,
+                visibleMediaIDs: ["img-1", "img-2"],
+                lastInteractedMediaID: "img-2"
+            ) == .init(mediaID: "img-1", animatedFromTile: false)
+        )
+
+        // Files tab with all tiles scrolled off-screen -> opens cover cleanly without off-screen flight.
+        #expect(
+            TaskDetailHeroBridge.select(
+                isFilesSection: true,
+                orderedMediaIDs: ordered,
+                visibleMediaIDs: [],
+                lastInteractedMediaID: "img-1"
+            ) == .init(mediaID: "img-1", animatedFromTile: false)
+        )
+
+        // Text-only note -> nil mediaID.
+        #expect(
+            TaskDetailHeroBridge.select(
+                isFilesSection: true,
+                orderedMediaIDs: [],
+                visibleMediaIDs: [],
+                lastInteractedMediaID: nil
+            ) == .init(mediaID: nil, animatedFromTile: false)
+        )
+    }
+
+    @Test @MainActor func predictedCoverIdentifiersHonorSortOrderAndHiddenMedia() {
+        let older = StoredNote(
+            id: "note-old",
+            noteID: "old",
+            canonicalURL: "https://www.xiaohongshu.com/explore/old",
+            title: "Older",
+            body: "",
+            metadata: NoteMetadata(publishedAt: Date(timeIntervalSince1970: 5000)),
+            createdAt: Date(timeIntervalSince1970: 1000),
+            mediaAssets: [
+                MediaAssetRecord(localIdentifier: "hidden-id", fileName: "a.jpg", isVideo: false),
+                MediaAssetRecord(localIdentifier: "old-cover", fileName: "b.jpg", isVideo: false)
+            ]
+        )
+        var fileRecord = MediaAssetRecord(localIdentifier: "", fileName: "c.jpg", isVideo: false)
+        fileRecord.filesPaths = ["/archive/c.jpg"]
+        let newer = StoredNote(
+            id: "note-new",
+            noteID: "new",
+            canonicalURL: "https://www.xiaohongshu.com/explore/new",
+            title: "Newer",
+            body: "",
+            metadata: NoteMetadata(publishedAt: Date(timeIntervalSince1970: 1500)),
+            createdAt: Date(timeIntervalSince1970: 2000),
+            mediaAssets: [fileRecord]
+        )
+        let newestOrder = MediaLibraryModel.predictedCoverIdentifiers(
+            notes: [older, newer],
+            hiddenMediaIDs: ["hidden-id"],
+            sortOrder: .savedNewest,
+            limit: 10
+        )
+        #expect(newestOrder == ["file:/archive/c.jpg", "old-cover"])
+
+        let publishedOrder = MediaLibraryModel.predictedCoverIdentifiers(
+            notes: [older, newer],
+            hiddenMediaIDs: ["hidden-id"],
+            sortOrder: .publishedNewest,
+            limit: 10
+        )
+        #expect(publishedOrder == ["old-cover", "file:/archive/c.jpg"])
+    }
 }

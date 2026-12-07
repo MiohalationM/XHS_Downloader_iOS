@@ -42,53 +42,581 @@ struct GlassBackdrop: View {
     }
 }
 
+private struct FetchedAssetsBox: @unchecked Sendable {
+    let assets: [PHAsset]
+}
+
+private final class ThumbnailPrewarmRequestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestID: PHImageRequestID = PHInvalidImageRequestID
+    private var continuation: CheckedContinuation<UIImage?, Never>?
+    private var finished = false
+    private var cancelled = false
+
+    func start(
+        continuation: CheckedContinuation<UIImage?, Never>,
+        request: () -> PHImageRequestID
+    ) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            continuation.resume(returning: nil)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+
+        let id = request()
+
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            if id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+            return
+        }
+        if !finished {
+            requestID = id
+        }
+        lock.unlock()
+    }
+
+    func finish(with image: UIImage?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        requestID = PHInvalidImageRequestID
+        lock.unlock()
+        cont?.resume(returning: image)
+    }
+
+    func cancel() {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        cancelled = true
+        let id = requestID
+        let cont = continuation
+        continuation = nil
+        requestID = PHInvalidImageRequestID
+        lock.unlock()
+        if id != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+        cont?.resume(returning: nil)
+    }
+}
+
 @MainActor
 final class MediaLibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
+    private struct OrphanReconcileSignature: Equatable {
+        let orphanIDs: Set<String>
+        let libraryRevision: Int
+    }
+
     @Published var assets: [PHAsset] = []
-    @Published var authorized = false
+    @Published var authorized: Bool
+    @Published private(set) var hasLoaded = false
+    @Published private(set) var revision: Int = 0
     private var legacyIdentifiers: [String] = []
     private var isObserving = false
+    private var lastAuthorizationStatus: PHAuthorizationStatus?
+    private var debounceTask: Task<Void, Never>?
+    private var fetchTask: Task<Void, Never>?
+    private var prewarmThumbnailsTask: Task<Void, Never>?
+    private var reloadGeneration: UInt64 = 0
+    private var lastReconciledSignature: OrphanReconcileSignature?
+    private let authorizationStatusProvider: @Sendable () -> PHAuthorizationStatus
+
+    init(
+        authorizationStatusProvider: @escaping @Sendable () -> PHAuthorizationStatus = {
+            PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        }
+    ) {
+        self.authorizationStatusProvider = authorizationStatusProvider
+        let status = authorizationStatusProvider()
+        lastAuthorizationStatus = status
+        authorized = status == .authorized || status == .limited
+        super.init()
+    }
 
     deinit {
+        debounceTask?.cancel()
+        fetchTask?.cancel()
+        prewarmThumbnailsTask?.cancel()
         if isObserving { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
-        Task { @MainActor [weak self] in self?.reload() }
+        Task { @MainActor [weak self] in
+            self?.scheduleDebouncedReload()
+        }
+    }
+
+    /// Silently loads Photos assets, reconciles orphan photos, and warms top
+    /// cover thumbnails after startup ONLY when Photos access is already
+    /// granted. Never prompts for permission.
+    func prewarmIfAuthorized(coordinator: DownloadCoordinator) async {
+        let status = authorizationStatusProvider()
+        lastAuthorizationStatus = status
+        let isAuthorized = status == .authorized || status == .limited
+        if authorized != isAuthorized {
+            authorized = isAuthorized
+            revision &+= 1
+        }
+        guard isAuthorized else { return }
+
+        let sortRaw = UserDefaults.standard.string(forKey: "library.sortOrder") ?? NoteSortOrder.savedNewest.rawValue
+        let sortOrder = NoteSortOrder(rawValue: sortRaw) ?? .savedNewest
+
+        // Phase 1: Immediately hydrate top cover thumbnails from the local disk
+        // cache in parallel with `PHAsset` fetching (~20ms total) so frame 0 of
+        // the Notes tab is already retina-sharp on cold launch.
+        let predictedCoverIDs = Self.predictedCoverIdentifiers(
+            notes: coordinator.notes,
+            hiddenMediaIDs: coordinator.hiddenMediaIDs,
+            sortOrder: sortOrder,
+            limit: 14
+        )
+        let diskWarmTask = Task(priority: .userInitiated) {
+            await Self.warmDiskThumbnails(for: predictedCoverIDs)
+        }
+
+        let legacyIDs = coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier)
+        await load(legacyIdentifiers: legacyIDs, requestPermission: false)
+        await diskWarmTask.value
+        guard !Task.isCancelled else { return }
+
+        await reconcileOrphanPhotosIfNeeded(coordinator: coordinator)
+        guard !Task.isCancelled else { return }
+
+        // Phase 2: Warm any remaining top covers that missed the disk cache
+        // (such as freshly downloaded notes) in bounded parallel via Photos.
+        let coverIDs = Self.initialCoverAssetIDs(
+            notes: coordinator.notes,
+            assets: assets,
+            hiddenMediaIDs: coordinator.hiddenMediaIDs,
+            sortOrder: sortOrder,
+            limit: 14
+        )
+        startThumbnailPrewarm(for: coverIDs)
     }
 
     func load(legacyIdentifiers: [String], requestPermission: Bool = false) async {
+        let previousLegacy = self.legacyIdentifiers
         self.legacyIdentifiers = legacyIdentifiers
         if requestPermission { _ = await PhotoLibraryService.shared.requestWriteAuthorization() }
-        reload()
+        let currentStatus = authorizationStatusProvider()
+        let statusUnchanged = lastAuthorizationStatus == currentStatus
+        if !requestPermission && statusUnchanged && previousLegacy == legacyIdentifiers {
+            if hasLoaded { return }
+            if let activeFetch = fetchTask {
+                await activeFetch.value
+                return
+            }
+        }
+        debounceTask?.cancel()
+        debounceTask = nil
+        await performReload()
     }
 
-    private func reload() {
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        authorized = status == .authorized || status == .limited
-        guard authorized else { assets = []; return }
+    func reloadIfNeededOnForeground(legacyIdentifiers: [String]) async {
+        let previousLegacy = self.legacyIdentifiers
+        self.legacyIdentifiers = legacyIdentifiers
+        let currentStatus = authorizationStatusProvider()
+        let statusChanged = lastAuthorizationStatus != currentStatus
+        guard !hasLoaded || !authorized || statusChanged || previousLegacy != legacyIdentifiers else { return }
+        if !statusChanged && previousLegacy == legacyIdentifiers, let activeFetch = fetchTask {
+            await activeFetch.value
+            return
+        }
+        debounceTask?.cancel()
+        debounceTask = nil
+        await performReload()
+    }
+
+    func reconcileOrphanPhotosIfNeeded(coordinator: DownloadCoordinator) async {
+        guard coordinator.isLoaded, authorized,
+              !assets.isEmpty, !coordinator.notes.isEmpty else { return }
+        let boundIDs = Set(coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier))
+        let hidden = coordinator.hiddenMediaIDs
+        let orphans = assets.filter { !boundIDs.contains($0.localIdentifier) && !hidden.contains($0.localIdentifier) }
+        guard !orphans.isEmpty else { return }
+        let signature = OrphanReconcileSignature(
+            orphanIDs: Set(orphans.map(\.localIdentifier)),
+            libraryRevision: coordinator.libraryRevision
+        )
+        guard lastReconciledSignature != signature else { return }
+        lastReconciledSignature = signature
+
+        let presentPhotoIDs = Set(assets.map(\.localIdentifier))
+        let box = FetchedAssetsBox(assets: orphans)
+        let candidates = await Task.detached(priority: .utility) {
+            MediaLibraryModel.orphanCandidates(from: box.assets)
+        }.value
+        guard !Task.isCancelled else { return }
+        _ = coordinator.reconcileOrphanPhotos(candidates, presentPhotoIDs: presentPhotoIDs)
+    }
+
+    private func startThumbnailPrewarm(for coverIDs: [String]) {
+        guard !coverIDs.isEmpty else { return }
+        let assetMap = Dictionary(assets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+        let targets: [(String, PHAsset)] = coverIDs.compactMap { id in
+            guard MediaPreviewImages.shared.image(for: id) == nil,
+                  MediaThumbnailCache.shared.image(for: id) == nil,
+                  let asset = assetMap[id] else { return nil }
+            return (id, asset)
+        }
+        guard !targets.isEmpty else { return }
+
+        prewarmThumbnailsTask?.cancel()
+        let boxedTargets = targets.map { (id: $0.0, asset: FetchedAssetsBox(assets: [$0.1])) }
+        prewarmThumbnailsTask = Task(priority: .userInitiated) { [weak self] in
+            let maxConcurrent = 4
+            var nextIndex = 0
+            await withTaskGroup(of: (String, UIImage?)?.self) { group in
+                func enqueueNext() {
+                    guard nextIndex < boxedTargets.count else { return }
+                    let entry = boxedTargets[nextIndex]
+                    nextIndex += 1
+                    group.addTask(priority: .userInitiated) {
+                        guard !Task.isCancelled, let asset = entry.asset.assets.first else { return nil }
+                        if let disk = await MediaDiskThumbnailCache.shared.image(for: entry.id) {
+                            return (entry.id, disk)
+                        }
+                        guard let raw = await Self.requestLocalThumbnail(for: asset) else { return nil }
+                        let prepared = await raw.byPreparingForDisplay() ?? raw
+                        await MediaDiskThumbnailCache.shared.store(raw, for: entry.id)
+                        return (entry.id, prepared)
+                    }
+                }
+                for _ in 0..<min(maxConcurrent, boxedTargets.count) { enqueueNext() }
+                for await result in group {
+                    if let (id, image) = result, let image, !Task.isCancelled {
+                        MediaThumbnailCache.shared.insert(image, for: id)
+                    }
+                    if !Task.isCancelled { enqueueNext() }
+                }
+            }
+            self?.prewarmThumbnailsTask = nil
+        }
+    }
+
+    private static func warmDiskThumbnails(for coverIDs: [String]) async {
+        let missing = coverIDs.filter { id in
+            !id.isEmpty &&
+            MediaPreviewImages.shared.image(for: id) == nil &&
+            MediaThumbnailCache.shared.image(for: id) == nil
+        }
+        guard !missing.isEmpty else { return }
+        let maxConcurrent = 4
+        var nextIndex = 0
+        await withTaskGroup(of: (String, UIImage?)?.self) { group in
+            func enqueueNext() {
+                guard nextIndex < missing.count else { return }
+                let id = missing[nextIndex]
+                nextIndex += 1
+                group.addTask(priority: .userInitiated) {
+                    guard !Task.isCancelled else { return nil }
+                    let image = await MediaDiskThumbnailCache.shared.image(for: id)
+                    return (id, image)
+                }
+            }
+            for _ in 0..<min(maxConcurrent, missing.count) { enqueueNext() }
+            for await result in group {
+                if let (id, image) = result, let image, !Task.isCancelled {
+                    MediaThumbnailCache.shared.insert(image, for: id)
+                }
+                if !Task.isCancelled { enqueueNext() }
+            }
+        }
+    }
+
+    private nonisolated static func requestLocalThumbnail(for asset: PHAsset) async -> UIImage? {
+        let targetSize = MediaThumbnailSizing.targetSize(
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight
+        )
+        let box = ThumbnailPrewarmRequestBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.start(continuation: continuation) {
+                    let options = PHImageRequestOptions()
+                    options.deliveryMode = .highQualityFormat
+                    options.resizeMode = .exact
+                    options.preferHDR = true
+                    options.isNetworkAccessAllowed = false
+                    return PHImageManager.default().requestImage(
+                        for: asset,
+                        targetSize: targetSize,
+                        contentMode: .aspectFit,
+                        options: options
+                    ) { image, info in
+                        let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
+                        let cancelled = info?[PHImageCancelledKey] as? Bool == true
+                        if cancelled {
+                            box.finish(with: nil)
+                            return
+                        }
+                        if degraded { return }
+                        box.finish(with: image)
+                    }
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    static func predictedCoverIdentifiers(
+        notes: [StoredNote],
+        hiddenMediaIDs: Set<String>,
+        sortOrder: NoteSortOrder,
+        limit: Int = 14
+    ) -> [String] {
+        guard limit > 0, !notes.isEmpty else { return [] }
+        let ordered: [StoredNote]
+        switch sortOrder {
+        case .savedNewest:
+            ordered = notes.sorted { $0.createdAt > $1.createdAt }
+        case .savedOldest:
+            ordered = notes.sorted { $0.createdAt < $1.createdAt }
+        case .publishedNewest:
+            ordered = notes.sorted { ($0.metadata.publishedAt ?? $0.createdAt) > ($1.metadata.publishedAt ?? $1.createdAt) }
+        }
+        var seen = Set<String>()
+        var result: [String] = []
+        for note in ordered {
+            for record in note.mediaAssets {
+                let id: String
+                if !record.localIdentifier.isEmpty && !hiddenMediaIDs.contains(record.localIdentifier) {
+                    id = record.localIdentifier
+                } else if !record.archivePaths.isEmpty {
+                    let fileID = "file:" + record.archivePaths.joined(separator: "\n")
+                    guard !hiddenMediaIDs.contains(fileID) else { continue }
+                    id = fileID
+                } else {
+                    continue
+                }
+                if seen.insert(id).inserted {
+                    result.append(id)
+                }
+                break
+            }
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    static func initialCoverAssetIDs(
+        notes: [StoredNote],
+        assets: [PHAsset],
+        hiddenMediaIDs: Set<String>,
+        sortOrder: NoteSortOrder,
+        limit: Int = 14
+    ) -> [String] {
+        guard limit > 0, !assets.isEmpty else { return [] }
+        let media = assets.map(LibraryMedia.init)
+        let all = NoteLibrary.notes(stored: notes, media: media, hiddenMediaIDs: hiddenMediaIDs)
+        let sorted = NoteLibrary.sorted(all, by: sortOrder)
+        var seen = Set<String>()
+        var result: [String] = []
+        for note in sorted {
+            guard let coverID = note.cover?.id,
+                  !coverID.isEmpty,
+                  !coverID.hasPrefix("file:"),
+                  seen.insert(coverID).inserted else { continue }
+            result.append(coverID)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    private func scheduleDebouncedReload() {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            self.debounceTask = nil
+            await self.performReload()
+        }
+    }
+
+    private func performReload() async {
+        let status = authorizationStatusProvider()
+        lastAuthorizationStatus = status
+        let isAuthorized = status == .authorized || status == .limited
+        let authChanged = authorized != isAuthorized
+        authorized = isAuthorized
+
+        guard isAuthorized else {
+            fetchTask?.cancel()
+            fetchTask = nil
+            hasLoaded = true
+            let hadAssets = !assets.isEmpty
+            if hadAssets { assets = [] }
+            if authChanged || hadAssets { revision &+= 1 }
+            return
+        }
+
+        if authChanged { revision &+= 1 }
+
         // Registering a Photos observer can request access. Do it only after
         // authorization, never while constructing an inactive Library tab.
         if !isObserving {
             PHPhotoLibrary.shared().register(self)
             isObserving = true
         }
-        var result: [PHAsset] = []
+
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        fetchTask?.cancel()
+
+        let legacyIDs = legacyIdentifiers
+        let albumID = UserDefaults.standard.string(forKey: "photos.albumIdentifier")
         #if DEBUG
         let fixture = ProcessInfo.processInfo.arguments.contains { ["-ui-test-task-center", "-ui-test-note-feed", "-ui-test-text-notes"].contains($0) }
         #else
         let fixture = false
         #endif
-        if !fixture, let id = UserDefaults.standard.string(forKey: "photos.albumIdentifier"),
-           let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject {
-            PHAsset.fetchAssets(in: album, options: nil).enumerateObjects { asset, _, _ in result.append(asset) }
+
+        let task = Task<Void, Never> { [weak self] in
+            let fetched = await Task.detached(priority: .userInitiated) {
+                Self.fetchAssetsSnapshot(legacyIdentifiers: legacyIDs, albumID: albumID, fixture: fixture)
+            }.value
+            guard let self, !Task.isCancelled, self.reloadGeneration == generation else { return }
+            self.fetchTask = nil
+            let previousIDs = self.assets.map(\.localIdentifier)
+            let nextIDs = fetched.assets.map(\.localIdentifier)
+            if previousIDs != nextIDs {
+                self.assets = fetched.assets
+                self.revision &+= 1
+            }
+            self.hasLoaded = true
+        }
+        fetchTask = task
+        await task.value
+    }
+
+    private nonisolated static func fetchAssetsSnapshot(
+        legacyIdentifiers: [String],
+        albumID: String?,
+        fixture: Bool
+    ) -> FetchedAssetsBox {
+        var result: [PHAsset] = []
+        if !fixture {
+            if let albumID,
+               let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumID], options: nil).firstObject {
+                PHAsset.fetchAssets(in: album, options: nil).enumerateObjects { asset, _, _ in result.append(asset) }
+            } else {
+                let fallbackAlbums = PhotoLibraryService.findExistingAppAlbums()
+                if let primary = fallbackAlbums.first {
+                    UserDefaults.standard.set(primary.localIdentifier, forKey: "photos.albumIdentifier")
+                }
+                for album in fallbackAlbums {
+                    PHAsset.fetchAssets(in: album, options: nil).enumerateObjects { asset, _, _ in result.append(asset) }
+                }
+            }
         }
         // Old versions saved without an album. Keep those Photos references visible.
-        PHAsset.fetchAssets(withLocalIdentifiers: legacyIdentifiers, options: nil)
-            .enumerateObjects { asset, _, _ in result.append(asset) }
+        let photoIDs = legacyIdentifiers.filter { !$0.isEmpty && !$0.hasPrefix("file:") }
+        if !photoIDs.isEmpty {
+            PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil)
+                .enumerateObjects { asset, _, _ in result.append(asset) }
+        }
         var seen = Set<String>()
-        assets = result.filter { seen.insert($0.localIdentifier).inserted }
+        let deduplicated = result
+            .filter { seen.insert($0.localIdentifier).inserted }
             .sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        return FetchedAssetsBox(assets: deduplicated)
+    }
+
+    nonisolated static func orphanCandidates(from assets: [PHAsset]) -> [OrphanPhotoCandidate] {
+        let preferredTypes: [PHAssetResourceType] = [.fullSizePhoto, .photo, .fullSizeVideo, .video]
+        return assets.map { asset in
+            let resources = PHAssetResource.assetResources(for: asset)
+            let primary = preferredTypes.lazy.compactMap { type in
+                resources.first(where: { $0.type == type && !$0.originalFilename.isEmpty })
+            }.first ?? resources.first(where: { !$0.originalFilename.isEmpty })
+            return OrphanPhotoCandidate(
+                localIdentifier: asset.localIdentifier,
+                originalFilename: primary?.originalFilename,
+                pixelWidth: asset.pixelWidth,
+                pixelHeight: asset.pixelHeight,
+                isVideo: asset.mediaType == .video,
+                isLive: asset.mediaSubtypes.contains(.photoLive),
+                creationDate: asset.creationDate
+            )
+        }
+    }
+}
+
+private struct NoteLibrarySnapshotKey: Equatable {
+    let libraryRevision: Int
+    let assetsRevision: Int
+    let sortOrder: NoteSortOrder
+    let scope: Int
+    let filter: Int
+    let authorFilter: String?
+    let collectionFilter: UUID?
+    let search: String
+}
+
+private struct NoteLibrarySnapshot {
+    let sortedNotes: [LibraryNote]
+    let visible: [LibraryNote]
+    let visibleIDs: Set<String>
+    let authors: [(key: String, name: String, count: Int)]
+}
+
+@MainActor
+private final class NoteLibrarySnapshotCache: ObservableObject {
+    private struct RangesKey: Equatable {
+        let snapshotKey: NoteLibrarySnapshotKey
+        let widthPoints: Int
+        let columns: Int
+    }
+
+    private var cachedKey: NoteLibrarySnapshotKey?
+    private var cachedSnapshot: NoteLibrarySnapshot?
+    private var cachedRangesKey: RangesKey?
+    private var cachedRanges: [String: ClosedRange<CGFloat>] = [:]
+
+    func snapshot(for key: NoteLibrarySnapshotKey, build: () -> NoteLibrarySnapshot) -> NoteLibrarySnapshot {
+        if cachedKey == key, let cachedSnapshot {
+            return cachedSnapshot
+        }
+        let built = build()
+        cachedKey = key
+        cachedSnapshot = built
+        cachedRangesKey = nil
+        cachedRanges = [:]
+        return built
+    }
+
+    func verticalRanges(
+        for key: NoteLibrarySnapshotKey,
+        width: CGFloat,
+        columns: Int,
+        build: () -> [String: ClosedRange<CGFloat>]
+    ) -> [String: ClosedRange<CGFloat>] {
+        let rangesKey = RangesKey(snapshotKey: key, widthPoints: Int(width.rounded()), columns: columns)
+        if cachedRangesKey == rangesKey {
+            return cachedRanges
+        }
+        let built = build()
+        cachedRangesKey = rangesKey
+        cachedRanges = built
+        return built
     }
 }
 
@@ -97,8 +625,11 @@ struct MediaLibraryView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var coordinator: DownloadCoordinator
-    @StateObject private var model = MediaLibraryModel()
-    @StateObject private var preferences = NoteLibraryPreferences()
+    @ObservedObject var model: MediaLibraryModel
+    @Binding var pendingOpenNoteKey: String?
+    @Binding var pendingSearchTopic: String?
+    @StateObject private var snapshotCache = NoteLibrarySnapshotCache()
+    @AppStorage("library.sortOrder") private var sortOrderRaw: String = NoteSortOrder.savedNewest.rawValue
     @StateObject private var presentation = MediaPresentation()
     @Namespace private var previewTransition
     @StateObject private var feedGeometry = NoteHeroGeometry()
@@ -130,32 +661,58 @@ struct MediaLibraryView: View {
     @State private var collectionToDelete: NoteCollection?
     @State private var authorToRemark: AuthorTarget?
     @State private var remarkText = ""
+    @State private var browserCapturePrompt: BrowserCaptureTarget?
+    @State private var browserCaptureSheet: BrowserCaptureTarget?
+    @State private var pendingMetadataNotice: String?
     @State private var scrollBucket: Int = 0
     @State private var lastViewportHeight: CGFloat = 0
+    @State private var hasSettledInitialFeed = false
+
+    private struct OrphanReconcileTrigger: Equatable {
+        let isLoaded: Bool
+        let authorized: Bool
+        let hasLoadedPhotos: Bool
+        let libraryRevision: Int
+        let assetsRevision: Int
+    }
+
+    private struct PendingOpenNoteTrigger: Equatable {
+        let key: String?
+        let isFeedReady: Bool
+        let libraryRevision: Int
+        let assetsRevision: Int
+    }
 
     struct AuthorTarget: Identifiable {
         let id: String
         let name: String
     }
 
-    private struct LibrarySnapshot {
-        let sortedNotes: [LibraryNote]
-        let visible: [LibraryNote]
-        let visibleIDs: Set<String>
-        let authors: [(key: String, name: String, count: Int)]
-        let selectedNotes: [LibraryNote]
-        let selectedLinks: [String]
+    struct BrowserCaptureTarget: Identifiable {
+        let id: String
+        let url: URL
+    }
+
+    private var sortOrder: NoteSortOrder {
+        NoteSortOrder(rawValue: sortOrderRaw) ?? .savedNewest
+    }
+
+    private var sortOrderBinding: Binding<NoteSortOrder> {
+        Binding(
+            get: { NoteSortOrder(rawValue: sortOrderRaw) ?? .savedNewest },
+            set: { sortOrderRaw = $0.rawValue }
+        )
     }
 
     private var identifiers: [String] { coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier) }
 
-    /// Computes note merging, sorting, filtering and author grouping once per
-    /// render pass instead of repeating O(N log N) passes across body subviews.
-    private func makeSnapshot() -> LibrarySnapshot {
+    /// Computes note merging, sorting, filtering and author grouping only when
+    /// the library, Photos snapshot, or active query parameters actually change.
+    private func makeSnapshot() -> NoteLibrarySnapshot {
         let all = NoteLibrary.notes(stored: coordinator.notes,
                                     media: model.assets.map(LibraryMedia.init),
                                     hiddenMediaIDs: coordinator.hiddenMediaIDs)
-        let sorted = NoteLibrary.sorted(all, by: preferences.sortOrder)
+        let sorted = NoteLibrary.sorted(all, by: sortOrder)
         let activeCollection = collectionFilter.flatMap { coordinator.collection($0) }
         let visible = sorted.filter { note in
             guard note.matches(query: search, filter: filter,
@@ -170,26 +727,38 @@ struct MediaLibraryView: View {
             guard let key = note.authorKey else { continue }
             var entry = authorMap[key] ?? (note.author, 0)
             entry.count += 1
-            entry.name = coordinator.remark(for: key) ?? note.author
+            entry.name = note.displayAuthor(remark: coordinator.remark(for: key))
             authorMap[key] = entry
         }
         let authors = authorMap.map { (key: $0.key, name: $0.value.name, count: $0.value.count) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let visibleIDs = Set(visible.map(\.id))
-        let selectedNotes = selection.isEmpty ? [] : visible.filter { selection.contains($0.id) }
-        let selectedLinks = selection.isEmpty ? [] : NoteLibrary.selectedLinks(in: sorted, noteIDs: selection)
-        return LibrarySnapshot(
+        return NoteLibrarySnapshot(
             sortedNotes: sorted,
             visible: visible,
             visibleIDs: visibleIDs,
-            authors: authors,
-            selectedNotes: selectedNotes,
-            selectedLinks: selectedLinks
+            authors: authors
         )
     }
 
     var body: some View {
-        let snapshot = makeSnapshot()
+        let isLoadingAuthorizedPhotos = model.authorized && !model.hasLoaded
+        let isFeedReady = !isLoadingAuthorizedPhotos
+        let snapshotKey = NoteLibrarySnapshotKey(
+            libraryRevision: coordinator.libraryRevision,
+            assetsRevision: model.revision,
+            sortOrder: sortOrder,
+            scope: scope,
+            filter: filter,
+            authorFilter: authorFilter,
+            collectionFilter: collectionFilter,
+            search: search
+        )
+        let snapshot = isLoadingAuthorizedPhotos
+            ? NoteLibrarySnapshot(sortedNotes: [], visible: [], visibleIDs: [], authors: [])
+            : snapshotCache.snapshot(for: snapshotKey) {
+                makeSnapshot()
+            }
         NavigationStack {
             GeometryReader { geometry in
                 let count = dynamicTypeSize.isAccessibilitySize && geometry.size.width < 520
@@ -202,137 +771,166 @@ struct MediaLibraryView: View {
                 let approxScrollY = CGFloat(scrollBucket) * step
                 let activeRange = (approxScrollY - viewportH * 1.25)...(approxScrollY + viewportH * 2.25)
                 let ranges = snapshot.visible.count > 24
-                    ? Self.estimatedVerticalRanges(for: snapshot.visible, width: width, columns: count,
-                                                   horizontalSpacing: 8, verticalSpacing: 10)
+                    ? snapshotCache.verticalRanges(for: snapshotKey, width: width, columns: count) {
+                        Self.estimatedVerticalRanges(for: snapshot.visible, width: width, columns: count,
+                                                     horizontalSpacing: 8, verticalSpacing: 10)
+                    }
                     : [:]
                 let masonryAnimation = XHSDesign.animation(reduceMotion, .spring(response: 0.42, dampingFraction: 0.84))
+                let allowMasonryAnimation = hasSettledInitialFeed && !reduceMotion
+                let activeMasonryAnimation: Animation? = allowMasonryAnimation ? masonryAnimation : nil
                 let visibleOrderKey = snapshot.visible.map(\.id)
                 ScrollView {
-                    // Without photo access the feed still shows text notes and
-                    // Files-saved media, with a compact prompt above them.
-                    if !model.authorized {
-                        permissionBanner
-                    }
-                    ZStack(alignment: .top) {
-                        MasonryLayout(columns: count, horizontalSpacing: 8, verticalSpacing: 10) {
-                            ForEach(snapshot.visible) { note in
-                                let isNearViewport = snapshot.visible.count <= 24 || (ranges[note.id]?.overlaps(activeRange) ?? true)
-                                NoteFeedCard(note: note, width: width,
-                                             selected: selection.contains(note.id),
-                                             isSelecting: isSelecting, liked: coordinator.likedNotes.contains(note.id),
-                                             loading: presentation.loadingIdentifier == note.cover?.id,
-                                             previewRevision: coordinator.archiveRevision,
-                                             isNearViewport: isNearViewport,
-                                             namespace: previewTransition,
-                                             heroGeometry: feedGeometry,
-                                             onOpen: { if isSelecting { toggle(note) } else { open(note) } },
-                                             onLike: {
-                                                 withAnimation(masonryAnimation) {
-                                                     coordinator.toggleLike(noteID: note.id)
-                                                 }
-                                             })
-                                    .task(id: isNearViewport ? note.id : "") {
-                                        guard isNearViewport else { return }
-                                        await repairAuthor(note)
-                                    }
-                                    .contextMenu {
-                                        Button { open(note) } label: { Label(L10n.text("library.open"), systemImage: "arrow.up.left.and.arrow.down.right") }
-                                        Button {
-                                            withAnimation(XHSDesign.animation(reduceMotion)) {
-                                                isSelecting = true
-                                                selection.insert(note.id)
-                                            }
-                                            AppFeedback.play(.selection)
-                                        } label: {
-                                            Label(L10n.text("library.select"), systemImage: "checkmark.circle")
+                    if isLoadingAuthorizedPhotos {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text(L10n.text("library.loading"))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 120)
+                        .accessibilityIdentifier("library-loading")
+                    } else {
+                        // Without photo access the feed still shows text notes and
+                        // Files-saved media, with a compact prompt above them.
+                        if !model.authorized {
+                            permissionBanner
+                        }
+                        ZStack(alignment: .top) {
+                            MasonryLayout(columns: count, horizontalSpacing: 8, verticalSpacing: 10) {
+                                ForEach(snapshot.visible) { note in
+                                    let isNearViewport = snapshot.visible.count <= 24 || (ranges[note.id]?.overlaps(activeRange) ?? true)
+                                    let displayedAuthor = note.displayAuthor(remark: coordinator.remark(for: note.authorKey))
+                                    NoteFeedCard(note: note, width: width,
+                                                 selected: selection.contains(note.id),
+                                                 isSelecting: isSelecting, liked: coordinator.likedNotes.contains(note.id),
+                                                 loading: presentation.loadingSourceKey == note.id,
+                                                 previewRevision: coordinator.archiveRevision,
+                                                 isNearViewport: isNearViewport,
+                                                 displayAuthor: displayedAuthor,
+                                                 namespace: previewTransition,
+                                                 heroGeometry: feedGeometry,
+                                                 onOpen: { if isSelecting { toggle(note) } else { open(note) } },
+                                                 onLike: {
+                                                     hasSettledInitialFeed = true
+                                                     withAnimation(masonryAnimation) {
+                                                         coordinator.toggleLike(noteID: note.id)
+                                                     }
+                                                 })
+                                        .task(id: isNearViewport ? note.id : "") {
+                                            guard isNearViewport else { return }
+                                            coordinator.enqueueMetadataRepair(noteKey: note.id)
                                         }
-                                        let liked = coordinator.likedNotes.contains(note.id)
-                                        Button {
-                                            withAnimation(masonryAnimation) {
-                                                coordinator.toggleLike(noteID: note.id)
-                                            }
-                                        } label: {
-                                            Label(L10n.text(liked ? "feed.bookmark.remove" : "feed.bookmark"),
-                                                  systemImage: liked ? "heart.slash" : "heart")
-                                        }
-                                        Button { exportNotes([note]) } label: { Label(L10n.text("library.notes.share"), systemImage: "square.and.arrow.up") }
-                                        if let authorKey = note.authorKey {
+                                        .contextMenu {
+                                            Button { open(note) } label: { Label(L10n.text("library.open"), systemImage: "arrow.up.left.and.arrow.down.right") }
                                             Button {
-                                                remarkText = coordinator.remark(for: authorKey) ?? ""
-                                                authorToRemark = AuthorTarget(id: authorKey, name: note.author)
+                                                withAnimation(XHSDesign.animation(reduceMotion)) {
+                                                    isSelecting = true
+                                                    selection.insert(note.id)
+                                                }
+                                                AppFeedback.play(.selection)
                                             } label: {
-                                                Label(L10n.text("library.author.remark"), systemImage: "pencil")
+                                                Label(L10n.text("library.select"), systemImage: "checkmark.circle")
                                             }
-                                        }
-                                        Menu {
-                                            ForEach(coordinator.collections) { collection in
+                                            let liked = coordinator.likedNotes.contains(note.id)
+                                            Button {
+                                                hasSettledInitialFeed = true
+                                                withAnimation(masonryAnimation) {
+                                                    coordinator.toggleLike(noteID: note.id)
+                                                }
+                                            } label: {
+                                                Label(L10n.text(liked ? "feed.bookmark.remove" : "feed.bookmark"),
+                                                      systemImage: liked ? "heart.slash" : "heart")
+                                            }
+                                            Button { exportNotes([note]) } label: { Label(L10n.text("library.notes.share"), systemImage: "square.and.arrow.up") }
+                                            if note.sourceURL != nil && !note.id.hasPrefix("asset:") {
                                                 Button {
-                                                    let ids: Set<String> = [note.id]
-                                                    let inside = coordinator.collection(collection.id)?.noteIDs.contains(note.id) ?? false
+                                                    refreshMetadata(for: note)
+                                                } label: {
+                                                    Label(L10n.text("library.note.refresh_metadata"), systemImage: "arrow.clockwise")
+                                                }
+                                            }
+                                            if let authorKey = note.authorKey {
+                                                Button {
+                                                    remarkText = coordinator.remark(for: authorKey) ?? ""
+                                                    authorToRemark = AuthorTarget(id: authorKey, name: note.author)
+                                                } label: {
+                                                    Label(L10n.text("library.author.remark"), systemImage: "pencil")
+                                                }
+                                            }
+                                            Menu {
+                                                ForEach(coordinator.collections) { collection in
+                                                    Button {
+                                                        let ids: Set<String> = [note.id]
+                                                        let inside = coordinator.collection(collection.id)?.noteIDs.contains(note.id) ?? false
+                                                        hasSettledInitialFeed = true
+                                                        withAnimation(masonryAnimation) {
+                                                            coordinator.setMembership(ids, in: collection.id, included: !inside)
+                                                        }
+                                                    } label: {
+                                                        Label("\((coordinator.collection(collection.id)?.noteIDs.contains(note.id) ?? false) ? "✓ " : "")  \(collection.name)",
+                                                              systemImage: "folder")
+                                                    }
+                                                }
+                                                Button { newCollectionName = ""; showsNewCollection = true } label: {
+                                                    Label(L10n.text("library.collection.new"), systemImage: "plus")
+                                                }
+                                            } label: {
+                                                Label(L10n.text("library.collection.add"), systemImage: "folder.badge.plus")
+                                            }
+                                            if let collectionFilter,
+                                               let collection = coordinator.collection(collectionFilter) {
+                                                Button(role: .destructive) {
+                                                    hasSettledInitialFeed = true
                                                     withAnimation(masonryAnimation) {
-                                                        coordinator.setMembership(ids, in: collection.id, included: !inside)
+                                                        coordinator.setMembership([note.id], in: collection.id, included: false)
                                                     }
                                                 } label: {
-                                                    Label("\((coordinator.collection(collection.id)?.noteIDs.contains(note.id) ?? false) ? "✓ " : "")  \(collection.name)",
-                                                          systemImage: "folder")
+                                                    Label(L10n.text("library.collection.delete"), systemImage: "folder.badge.minus")
                                                 }
                                             }
-                                            Button { newCollectionName = ""; showsNewCollection = true } label: {
-                                                Label(L10n.text("library.collection.new"), systemImage: "plus")
-                                            }
-                                        } label: {
-                                            Label(L10n.text("library.collection.add"), systemImage: "folder.badge.plus")
-                                        }
-                                        if let collectionFilter,
-                                           let collection = coordinator.collection(collectionFilter) {
-                                            Button(role: .destructive) {
-                                                withAnimation(masonryAnimation) {
-                                                    coordinator.setMembership([note.id], in: collection.id, included: false)
+                                            if coordinator.note(forKey: note.id)?.archivePaths.isEmpty == false {
+                                                Button {
+                                                    reauthorizeNote = note.id
+                                                    showsArchivePicker = true
+                                                } label: {
+                                                    Label(L10n.text("library.archive.reauthorize"), systemImage: "folder.badge.gearshape")
                                                 }
-                                            } label: {
-                                                Label(L10n.text("library.collection.delete"), systemImage: "folder.badge.minus")
+                                            }
+                                            Button(role: .destructive) { confirmNoteDeletion([note.id]) } label: {
+                                                Label(L10n.text("library.notes.delete"), systemImage: "trash")
                                             }
                                         }
-                                        if coordinator.note(forKey: note.id)?.archivePaths.isEmpty == false {
-                                            Button {
-                                                reauthorizeNote = note.id
-                                                showsArchivePicker = true
-                                            } label: {
-                                                Label(L10n.text("library.archive.reauthorize"), systemImage: "folder.badge.gearshape")
-                                            }
-                                        }
-                                        Button(role: .destructive) { confirmNoteDeletion([note.id]) } label: {
-                                            Label(L10n.text("library.notes.delete"), systemImage: "trash")
-                                        }
-                                    }
-                                    .transition(MasonryCardTransition(reduceMotion: reduceMotion))
+                                        .transition(MasonryCardTransition(reduceMotion: reduceMotion, enabled: allowMasonryAnimation))
+                                }
                             }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.top, 4)
-                        .padding(.bottom, 12)
-                        .onGeometryChange(for: Int.self) { proxy in
-                            let minY = proxy.frame(in: .named("feed-scroll")).minY
-                            let scrollOffset = max(0, -minY)
-                            return Int((scrollOffset / step).rounded(.down))
-                        } action: { newBucket in
-                            if scrollBucket != newBucket { scrollBucket = newBucket }
-                            if currentViewportHeight > 0, abs(lastViewportHeight - currentViewportHeight) > 1 {
-                                lastViewportHeight = currentViewportHeight
+                            .padding(.horizontal, 8)
+                            .padding(.top, 4)
+                            .padding(.bottom, 12)
+                            .onGeometryChange(for: Int.self) { proxy in
+                                let minY = proxy.frame(in: .named("feed-scroll")).minY
+                                let scrollOffset = max(0, -minY)
+                                return Int((scrollOffset / step).rounded(.down))
+                            } action: { newBucket in
+                                if scrollBucket != newBucket { scrollBucket = newBucket }
+                                if currentViewportHeight > 0, abs(lastViewportHeight - currentViewportHeight) > 1 {
+                                    lastViewportHeight = currentViewportHeight
+                                }
                             }
-                        }
 
-                        if snapshot.visible.isEmpty {
-                            GlassEmptyState(
-                                title: search.isEmpty ? L10n.text(scope == 1 ? "feed.bookmarks.empty" : "library.empty")
-                                                      : L10n.text("feed.search.empty"),
-                                systemImage: !search.isEmpty ? "magnifyingglass" : (scope == 1 ? "heart" : "photo.on.rectangle.angled")
-                            )
-                            .padding(.top, model.authorized ? 64 : 24)
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            if snapshot.visible.isEmpty {
+                                GlassEmptyState(
+                                    title: search.isEmpty ? L10n.text(scope == 1 ? "feed.bookmarks.empty" : "library.empty")
+                                                          : L10n.text("feed.search.empty"),
+                                    systemImage: !search.isEmpty ? "magnifyingglass" : (scope == 1 ? "heart" : "photo.on.rectangle.angled")
+                                )
+                                .padding(.top, model.authorized ? 64 : 24)
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            }
                         }
+                        .animation(activeMasonryAnimation, value: visibleOrderKey)
                     }
-                    .animation(masonryAnimation, value: visibleOrderKey)
                 }
                 .coordinateSpace(name: "feed-scroll")
                 .accessibilityIdentifier("library-note-feed")
@@ -360,8 +958,64 @@ struct MediaLibraryView: View {
                 }
             }
             .task(id: identifiers) { await model.load(legacyIdentifiers: identifiers) }
+            .task(id: OrphanReconcileTrigger(
+                isLoaded: coordinator.isLoaded,
+                authorized: model.authorized,
+                hasLoadedPhotos: model.hasLoaded,
+                libraryRevision: coordinator.libraryRevision,
+                assetsRevision: model.revision
+            )) {
+                guard model.hasLoaded else { return }
+                await model.reconcileOrphanPhotosIfNeeded(coordinator: coordinator)
+            }
+            .task(id: isFeedReady) {
+                guard isFeedReady, !hasSettledInitialFeed else { return }
+                // Let the initial hydrated layout frame settle without spring
+                // scrambling before enabling interactive masonry animations.
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                hasSettledInitialFeed = true
+            }
+            .task(id: PendingOpenNoteTrigger(
+                key: pendingOpenNoteKey,
+                isFeedReady: isFeedReady,
+                libraryRevision: coordinator.libraryRevision,
+                assetsRevision: model.revision
+            )) {
+                guard isFeedReady, let key = pendingOpenNoteKey else { return }
+                if let target = snapshot.sortedNotes.first(where: { $0.id == key }) {
+                    pendingOpenNoteKey = nil
+                    if !snapshot.visibleIDs.contains(target.id) {
+                        search = ""
+                        showsSearch = false
+                        scope = 0
+                        filter = 0
+                        authorFilter = nil
+                        collectionFilter = nil
+                    }
+                    open(target)
+                } else if coordinator.note(forKey: key) == nil {
+                    pendingOpenNoteKey = nil
+                }
+            }
+            .onChange(of: scope) { _, _ in hasSettledInitialFeed = true }
+            .onChange(of: filter) { _, _ in hasSettledInitialFeed = true }
+            .onChange(of: sortOrderRaw) { _, _ in hasSettledInitialFeed = true }
+            .onChange(of: pendingSearchTopic, initial: true) { _, topic in
+                guard let topic, !topic.isEmpty else { return }
+                pendingSearchTopic = nil
+                hasSettledInitialFeed = true
+                withAnimation(XHSDesign.animation(reduceMotion)) {
+                    search = topic
+                    showsSearch = true
+                    scope = 0
+                    filter = 0
+                    authorFilter = nil
+                    collectionFilter = nil
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                Task { await model.load(legacyIdentifiers: identifiers) }
+                Task { await model.reloadIfNeededOnForeground(legacyIdentifiers: identifiers) }
             }
             .onChange(of: snapshot.visibleIDs) { _, ids in
                 selection.formIntersection(ids)
@@ -373,10 +1027,11 @@ struct MediaLibraryView: View {
                                      preview: { $0.id.hasPrefix("text:") ? nil : $0.image },
                                      foregroundHeader: { AnyView(feedHeaderBar(snapshot: snapshot, bindFocus: false)) },
                                      cardFooter: currentOpened.map { note in
-                                         {
+                                         let displayedAuthor = note.displayAuthor(remark: coordinator.remark(for: note.authorKey))
+                                         return {
                                              AnyView(
                                                  NoteFeedCardFooter(
-                                                     author: note.author,
+                                                     author: displayedAuthor,
                                                      avatarURL: note.avatarURL,
                                                      liked: coordinator.likedNotes.contains(note.id),
                                                      isSelecting: isSelecting
@@ -497,12 +1152,50 @@ struct MediaLibraryView: View {
             } message: {
                 Text(L10n.text("library.author.remark.hint"))
             }
+            .alert(L10n.text("common.notice"), isPresented: Binding(
+                get: { browserCapturePrompt != nil },
+                set: { if !$0 { browserCapturePrompt = nil } }
+            )) {
+                Button(L10n.text("library.metadata.open_browser")) {
+                    if let target = browserCapturePrompt {
+                        browserCapturePrompt = nil
+                        browserCaptureSheet = target
+                        AppFeedback.play(.navigation)
+                    }
+                }
+                Button(L10n.text("common.cancel"), role: .cancel) { browserCapturePrompt = nil }
+            } message: {
+                Text(L10n.text("library.metadata.needs_browser"))
+            }
+            .sheet(item: $browserCaptureSheet, onDismiss: {
+                if let notice = pendingMetadataNotice {
+                    pendingMetadataNotice = nil
+                    errorMessage = notice
+                }
+            }) { target in
+                BrowserView(
+                    settings: coordinator.settings,
+                    initialURL: target.url,
+                    onImport: { _, _ in },
+                    onCaptureMetadata: { payload in
+                        let applied = coordinator.applyBrowserNoteMetadata(payload, toNoteKey: target.id)
+                        browserCaptureSheet = nil
+                        if applied {
+                            AppFeedback.play(.success)
+                            pendingMetadataNotice = L10n.text("library.metadata.updated")
+                        } else {
+                            AppFeedback.play(.warning)
+                            pendingMetadataNotice = L10n.text("library.metadata.up_to_date")
+                        }
+                    }
+                )
+            }
             .disabled(busy)
             .tint(.coral)
         }
     }
 
-    private func feedHeaderBar(snapshot: LibrarySnapshot, bindFocus: Bool) -> some View {
+    private func feedHeaderBar(snapshot: NoteLibrarySnapshot, bindFocus: Bool) -> some View {
         VStack(spacing: 4) {
             HStack(spacing: 10) {
                     if isSelecting {
@@ -615,6 +1308,10 @@ struct MediaLibraryView: View {
                     .clipped()
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
             }
+            if let progress = coordinator.metadataRepairProgress, progress.isRunning {
+                metadataRepairBanner(progress)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+            }
             if busy { ProgressView().padding(4) }
         }
         .padding(.bottom, 8)
@@ -641,9 +1338,44 @@ struct MediaLibraryView: View {
         .animation(XHSDesign.animation(reduceMotion), value: authorFilter)
         .animation(XHSDesign.animation(reduceMotion), value: collectionFilter)
         .animation(XHSDesign.animation(reduceMotion), value: isSelecting)
+        .animation(XHSDesign.animation(reduceMotion), value: coordinator.metadataRepairProgress?.isRunning == true)
         .selectionFeedback(scope)
         .selectionFeedback(filter)
-        .selectionFeedback(preferences.sortOrder)
+        .selectionFeedback(sortOrder)
+    }
+
+    private func metadataRepairBanner(_ progress: MetadataRepairProgress) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(.coral)
+            Text(L10n.format("library.metadata.repairing", progress.completed, progress.total))
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(.primary)
+                .contentTransition(.numericText())
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                coordinator.cancelMetadataRepair()
+                AppFeedback.play(.deactivation)
+            } label: {
+                Text(L10n.text("common.cancel"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.coral)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("feed-metadata-repair-cancel")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .xhsGlass(tint: .coral.opacity(0.08), interactive: false, in: Capsule())
+        .padding(.horizontal, 12)
+        .padding(.top, 2)
+        .accessibilityIdentifier("feed-metadata-repair-banner")
     }
 
     /// Author and collection filters live in the menu; once chosen they show
@@ -700,7 +1432,7 @@ struct MediaLibraryView: View {
             }
             .accessibilityIdentifier("library-enter-selection")
             Divider()
-            Picker(L10n.text("library.sort"), selection: $preferences.sortOrder.animation(XHSDesign.animation(reduceMotion, .spring(response: 0.42, dampingFraction: 0.84)))) {
+            Picker(L10n.text("library.sort"), selection: sortOrderBinding.animation(XHSDesign.animation(reduceMotion, .spring(response: 0.42, dampingFraction: 0.84)))) {
                 ForEach(NoteSortOrder.allCases) { order in
                     Text(L10n.text(order.localizationKey)).tag(order)
                 }
@@ -759,6 +1491,28 @@ struct MediaLibraryView: View {
             } label: {
                 Label(L10n.text("library.collections"), systemImage: "folder")
             }
+            let repairRunning = coordinator.metadataRepairProgress?.isRunning == true
+            let repairableCount = coordinator.repairableMetadataCount
+            if repairRunning || repairableCount > 0 {
+                Divider()
+                if repairRunning {
+                    Button(role: .destructive) {
+                        coordinator.cancelMetadataRepair()
+                        AppFeedback.play(.deactivation)
+                    } label: {
+                        Label(L10n.text("library.metadata.repair_cancel"), systemImage: "xmark.circle")
+                    }
+                    .accessibilityIdentifier("library-metadata-repair-cancel")
+                } else {
+                    Button {
+                        coordinator.repairAllMissingMetadata()
+                        AppFeedback.play(.confirmation)
+                    } label: {
+                        Label("\(L10n.text("library.metadata.repair_all")) (\(repairableCount))", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .accessibilityIdentifier("library-metadata-repair-all")
+                }
+            }
         } label: {
             Image(systemName: authorFilter != nil || collectionFilter != nil
                   ? "line.3.horizontal.decrease" : "line.3.horizontal")
@@ -776,8 +1530,10 @@ struct MediaLibraryView: View {
 
     /// Floating glass selection toolbar: the count on the left, actions grouped
     /// in one capsule on the right, both above the system tab bar.
-    private func selectionBar(snapshot: LibrarySnapshot) -> some View {
-        HStack(spacing: 10) {
+    private func selectionBar(snapshot: NoteLibrarySnapshot) -> some View {
+        let selectedNotes = selection.isEmpty ? [] : snapshot.visible.filter { selection.contains($0.id) }
+        let selectedLinks = selection.isEmpty ? [] : NoteLibrary.selectedLinks(in: snapshot.sortedNotes, noteIDs: selection)
+        return HStack(spacing: 10) {
                 Text(L10n.format("library.notes.selection_count", selection.count))
                     .font(.subheadline.weight(.semibold))
                     .contentTransition(.numericText(value: Double(selection.count)))
@@ -789,13 +1545,13 @@ struct MediaLibraryView: View {
                 HStack(spacing: 2) {
                     Menu {
                         Button {
-                            coordinator.copyToClipboard(snapshot.selectedLinks.joined(separator: "\n"))
-                            errorMessage = L10n.format("library.links.copied", snapshot.selectedLinks.count)
+                            coordinator.copyToClipboard(selectedLinks.joined(separator: "\n"))
+                            errorMessage = L10n.format("library.links.copied", selectedLinks.count)
                         } label: {
-                            Label(L10n.format("library.links.copy_selected", snapshot.selectedLinks.count),
+                            Label(L10n.format("library.links.copy_selected", selectedLinks.count),
                                   systemImage: "link")
                         }
-                        .disabled(snapshot.selectedLinks.isEmpty)
+                        .disabled(selectedLinks.isEmpty)
                     } label: {
                         Image(systemName: "ellipsis")
                             .foregroundStyle(.primary)
@@ -805,7 +1561,7 @@ struct MediaLibraryView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(L10n.text("library.more"))
                     .accessibilityIdentifier("library-selection-more")
-                    Button { exportNotes(snapshot.selectedNotes) } label: {
+                    Button { exportNotes(selectedNotes) } label: {
                         Image(systemName: "square.and.arrow.up")
                             .foregroundStyle(.primary)
                             .frame(width: 46, height: 46)
@@ -878,18 +1634,34 @@ struct MediaLibraryView: View {
         }
     }
 
+    private func refreshMetadata(for note: LibraryNote) {
+        guard !busy else { return }
+        busy = true
+        AppFeedback.play(.navigation)
+        let noteKey = note.id
+        Task {
+            defer { busy = false }
+            let outcome = await coordinator.refreshNoteMetadata(noteKey: noteKey)
+            switch outcome {
+            case .updated:
+                AppFeedback.play(.success)
+                errorMessage = L10n.text("library.metadata.updated")
+            case .unchanged:
+                AppFeedback.play(.confirmation)
+                errorMessage = L10n.text("library.metadata.up_to_date")
+            case .needsBrowser(let url):
+                AppFeedback.play(.warning)
+                browserCapturePrompt = BrowserCaptureTarget(id: noteKey, url: url)
+            case .failed(let message):
+                AppFeedback.play(.error)
+                errorMessage = message
+            }
+        }
+    }
+
     /// Opening must work for every note, including text-only ones. A note with a
     /// cover goes through the media presentation so the hero transition runs; a
     /// note without one opens the reader directly with a stand-in first frame.
-    /// Notes are keyed by identity now, so the repair entry point takes a note
-    /// key instead of a task UUID. The guard must use the real author state:
-    /// `authorKey` falls back to the "author unknown" placeholder and would
-    /// always look populated.
-    private func repairAuthor(_ note: LibraryNote) async {
-        guard !note.hasKnownAuthor else { return }
-        await coordinator.restoreMissingAuthor(noteKey: note.id)
-    }
-
     private func open(_ note: LibraryNote) {
         openedNote = note
         feedGeometry.selectedID = note.id
@@ -900,7 +1672,7 @@ struct MediaLibraryView: View {
             openTextOnly(note)
             return
         }
-        presentation.open(cover.id, identifiers: note.identifiers)
+        presentation.open(cover.id, identifiers: note.identifiers, sourceKey: note.id)
     }
 
     private func openTextOnly(_ note: LibraryNote) {
@@ -1068,8 +1840,10 @@ private struct MasonryLayout: Layout {
 /// - Exiting cards scale down gently (`0.92`) and fade out behind (`zIndex(0)`).
 private struct MasonryCardTransition: Transition {
     let reduceMotion: Bool
+    var enabled: Bool = true
 
     func body(content: Content, phase: TransitionPhase) -> some View {
+        guard enabled else { return content.opacity(1).scaleEffect(1).offset(y: 0).zIndex(2) }
         let scale: CGFloat = reduceMotion ? 1 : (phase == .willAppear ? 0.93 : (phase == .didDisappear ? 0.92 : 1))
         let yOffset: CGFloat = (!reduceMotion && phase == .willAppear) ? 84 : 0
         let zOrder: Double = phase == .identity ? 2 : (phase == .willAppear ? 1 : 0)
@@ -1516,7 +2290,9 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
         pixelSize = CGSize(width: max(1, asset.pixelWidth), height: max(1, asset.pixelHeight))
         imageView.contentMode = .scaleAspectFit
         imageView.preferredImageDynamicRange = .high
-        imageView.image = MediaPreviewImages.shared.image(for: identifier) ?? initialImage
+        imageView.image = MediaPreviewImages.shared.image(for: identifier)
+            ?? initialImage
+            ?? MediaThumbnailCache.shared.image(for: identifier)
         heroGeometry?.register(imageView, role: "image", id: identifier)
         if active, let cardID { cardGeometry?.register(imageView, role: "image", id: cardID) }
         if imageView.image != nil { spinner.stopAnimating() }
@@ -1656,16 +2432,33 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
         stillRequest = PHImageManager.default().requestImage(
             for: asset, targetSize: PHImageManagerMaximumSize, contentMode: .aspectFit, options: options
         ) { [weak self] image, info in
-            Task { @MainActor in
-                guard let self, !self.stopped,
-                      info?[PHImageResultIsDegradedKey] as? Bool != true,
-                      info?[PHImageCancelledKey] as? Bool != true else { return }
+            let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
+            let cancelled = info?[PHImageCancelledKey] as? Bool == true
+            Task(priority: .userInitiated) {
+                guard !degraded, !cancelled else { return }
+                let prepared: UIImage?
                 if let image {
-                    MediaPreviewImages.shared.insert(image, for: self.identifier)
-                    self.imageView.image = image
-                    self.spinner.stopAnimating()
+                    prepared = await image.byPreparingForDisplay() ?? image
+                } else {
+                    prepared = nil
                 }
-                else if info?[PHImageCancelledKey] as? Bool != true { self.fail() }
+                await MainActor.run {
+                    guard let self, !self.stopped else { return }
+                    if let prepared {
+                        MediaPreviewImages.shared.insert(prepared, for: self.identifier)
+                        let shouldCrossfade = self.imageView.image != nil && self.view.window != nil
+                        if shouldCrossfade {
+                            let transition = CATransition()
+                            transition.type = .fade
+                            transition.duration = 0.12
+                            self.imageView.layer.add(transition, forKey: "xhs.fullres.upgrade")
+                        }
+                        self.imageView.image = prepared
+                        self.spinner.stopAnimating()
+                    } else if self.imageView.image == nil {
+                        self.fail()
+                    }
+                }
             }
         }
     }
@@ -1673,15 +2466,17 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
     /// Files images share the Photos zoom canvas. Paired files stay still until
     /// held; a standalone video uses the standard player controls.
     private func configureFileMedia(_ identifier: String) {
-        let prepared = MediaPreviewImages.shared.image(for: identifier) ?? initialImage
-        if let prepared, prepared.size.width > 0, prepared.size.height > 0 {
+        let fullRes = MediaPreviewImages.shared.image(for: identifier)
+        let preview = fullRes ?? initialImage ?? MediaThumbnailCache.shared.image(for: identifier)
+        let hasPreview = preview.map { $0.size.width > 0 && $0.size.height > 0 } ?? false
+        if let preview, hasPreview {
             // Mount the prepared still synchronously so the hero transition
             // reads the exact destination frame on frame 0 instead of falling
             // back to a centered screen box.
-            pixelSize = CGSize(width: max(1, prepared.size.width), height: max(1, prepared.size.height))
+            pixelSize = CGSize(width: max(1, preview.size.width), height: max(1, preview.size.height))
             imageView.contentMode = .scaleAspectFit
             imageView.preferredImageDynamicRange = .high
-            imageView.image = prepared
+            imageView.image = preview
             configureZoom()
             canvas.addSubview(imageView)
             registerHeroViews()
@@ -1691,12 +2486,29 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
         fileLoad = Task { [weak self] in
             do {
                 let lease = try await ArchiveMediaLoader.shared.lease(identifier: identifier)
-                let image: UIImage
-                if let prepared { image = prepared }
-                else { image = try await ArchiveMediaLoader.shared.image(identifier: identifier, thumbnail: false) }
+                let decodedFullRes: UIImage?
+                if let fullRes {
+                    decodedFullRes = fullRes
+                } else {
+                    do {
+                        decodedFullRes = try await ArchiveMediaLoader.shared.image(identifier: identifier, thumbnail: false)
+                    } catch {
+                        if hasPreview {
+                            decodedFullRes = nil
+                        } else {
+                            throw error
+                        }
+                    }
+                }
+                guard let image = decodedFullRes ?? preview else {
+                    throw PhotoLibraryError.saveFailed
+                }
                 guard let self, !self.stopped, !Task.isCancelled else { return }
                 self.fileLease = lease
-                guard !lease.urls.isEmpty else { self.fail(); return }
+                guard !lease.urls.isEmpty else {
+                    if !hasPreview { self.fail() }
+                    return
+                }
                 self.pixelSize = CGSize(width: max(1, image.size.width), height: max(1, image.size.height))
                 if lease.urls.allSatisfy({ MediaFileValidator.isVideoFile($0) }), let video = lease.urls.first {
                     if self.scroll.superview != nil {
@@ -1714,12 +2526,17 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
                 self.imageView.contentMode = .scaleAspectFit
                 self.imageView.preferredImageDynamicRange = .high
                 self.imageView.image = image
-                MediaPreviewImages.shared.insert(image, for: identifier)
+                if let decodedFullRes {
+                    MediaPreviewImages.shared.insert(decodedFullRes, for: identifier)
+                }
                 if self.scroll.superview == nil {
                     self.configureZoom()
                     self.canvas.addSubview(self.imageView)
                 }
-                self.viewportSize = .zero
+                if self.scroll.zoomScale <= self.scroll.minimumZoomScale + 0.01 {
+                    self.viewportSize = .zero
+                    self.view.setNeedsLayout()
+                }
                 self.registerHeroViews()
                 if let motion = lease.urls.first(where: { MediaFileValidator.isVideoFile($0) }) {
                     self.liveView.isMuted = true
@@ -1738,11 +2555,12 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
                     self.configureLiveControls()
                 }
                 self.spinner.stopAnimating()
-                self.view.setNeedsLayout()
             } catch {
                 guard let self, !self.stopped, !Task.isCancelled else { return }
                 self.spinner.stopAnimating()
-                self.message.text = error.localizedDescription
+                if !hasPreview {
+                    self.message.text = error.localizedDescription
+                }
             }
         }
     }

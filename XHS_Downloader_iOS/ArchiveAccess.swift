@@ -179,7 +179,15 @@ actor ArchiveMediaLoader {
             // Always decode into memory while the security-scoped lease is active:
             // UIImage(contentsOfFile:) defers reads until CA render, after lease deinit.
             if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
-                let maxSize = thumbnail ? 600 : 4096
+                let maxSize: CGFloat
+                if thumbnail {
+                    let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+                    let pixelWidth = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
+                    let pixelHeight = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
+                    maxSize = MediaThumbnailSizing.maxPixelSize(pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+                } else {
+                    maxSize = 4096
+                }
                 let options: [CFString: Any] = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
@@ -199,7 +207,7 @@ actor ArchiveMediaLoader {
         if image == nil, let video = lease.urls.first(where: { MediaFileValidator.isVideoFile($0) }) {
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: video))
             generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: thumbnail ? 600 : 1600, height: thumbnail ? 600 : 1600)
+            generator.maximumSize = CGSize(width: thumbnail ? 1280 : 1920, height: thumbnail ? 1280 : 1920)
             let frame = try? await withTaskCancellationHandler {
                 try await generator.image(at: .zero)
             } onCancel: {

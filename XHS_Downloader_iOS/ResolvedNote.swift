@@ -47,7 +47,7 @@ extension XHSDownloader {
             throw XHSDownloaderError.parsingFailed
         }
         var metadata = extractMetadata(from: note)
-        for key in ["time", "publishTime", "createTime", "timestamp"] {
+        for key in ["time", "publishTime", "publish_time", "createTime", "timestamp", "timeStamp"] {
             if let raw = (note[key] as? NSNumber)?.doubleValue ?? (note[key] as? String).flatMap(Double.init), raw > 946684800 {
                 metadata.publishedAt = Date(timeIntervalSince1970: raw > 1e11 ? raw / 1000 : raw)
                 break
@@ -55,7 +55,8 @@ extension XHSDownloader {
         }
         if let uid = metadata.userId, var components = URLComponents(url: canonicalURL, resolvingAgainstBaseURL: false) {
             components.path = "/user/profile/" + uid
-            components.queryItems = components.queryItems?.filter { ["xsec_token", "xsec_source"].contains($0.name) }
+            let kept = components.queryItems?.filter { ["xsec_token", "xsec_source"].contains($0.name) }
+            components.queryItems = kept?.isEmpty == false ? kept : nil
             components.fragment = nil
             metadata.profileURL = components.url
         }
@@ -169,9 +170,19 @@ extension XHSDownloader {
         }
         if let mobile = root["noteData"] as? [String: Any],
            let data = mobile["data"] as? [String: Any],
-           let note = data["noteData"] as? [String: Any] {
+           var note = data["noteData"] as? [String: Any] {
             let noteID = firstNonEmptyString(note["noteId"], note["note_id"], note["id"])
-            return noteID == nil || noteID == id ? (note, nil) : nil
+            guard noteID == nil || noteID == id else { return nil }
+            let hasUser = ["user", "user_info", "userInfo", "author"].contains {
+                (note[$0] as? [String: Any])?.isEmpty == false
+            }
+            if !hasUser {
+                let siblingUsers = ["user", "userInfo", "user_info"].compactMap { data[$0] as? [String: Any] }
+                if let siblingUser = siblingUsers.first(where: { !$0.isEmpty }) {
+                    note["user"] = siblingUser
+                }
+            }
+            return (note, nil)
         }
         if matches(noteRoot) { return (noteRoot, nil) }
         if let note = noteRoot["note"] as? [String: Any], matches(note) { return unwrap(noteRoot) }

@@ -669,11 +669,12 @@ extension XHSDownloader {
 
     func extractMetadata(from note: [String: Any]) -> NoteMetadata {
         var metadata = NoteMetadata()
-        if let user = note["user"] as? [String: Any] ?? note["user_info"] as? [String: Any] {
+        let userCandidates = ["user", "user_info", "userInfo", "author"].compactMap { note[$0] as? [String: Any] }
+        if let user = userCandidates.first(where: { !$0.isEmpty }) ?? userCandidates.first {
             metadata.userName = firstNonEmptyString(user["nickname"], user["nickName"], user["name"], user["userName"], user["user_name"])
             metadata.userId = firstNonEmptyString(user["userId"], user["userid"], user["user_id"], user["id"])
             metadata.redId = firstNonEmptyString(user["redId"], user["red_id"])
-            if let avatar = firstNonEmptyString(user["avatar"], user["image"], user["imageb"], user["avatarUrl"]) {
+            if let avatar = firstNonEmptyString(user["avatar"], user["image"], user["imageb"], user["images"], user["avatarUrl"]) {
                 let absolute = avatar.hasPrefix("//") ? "https:" + avatar : avatar
                 if let url = URL(string: absolute), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                     metadata.avatarURL = url

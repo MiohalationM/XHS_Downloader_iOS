@@ -154,6 +154,36 @@ extension View {
             self
         }
     }
+
+    @ViewBuilder
+    func xhsCardTransitionSource<ID: Hashable>(
+        id: ID,
+        in namespace: Namespace.ID,
+        cornerRadius: CGFloat = XHSDesign.cardRadius
+    ) -> some View {
+        if #available(iOS 18.0, *) {
+            self.matchedTransitionSource(id: id, in: namespace) { configuration in
+                configuration
+                    .background(.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            }
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func xhsNavigationZoom<ID: Hashable>(
+        enabled: Bool,
+        id: ID,
+        in namespace: Namespace.ID
+    ) -> some View {
+        if enabled, #available(iOS 18.0, *) {
+            self.navigationTransition(.zoom(sourceID: id, in: namespace))
+        } else {
+            self
+        }
+    }
 }
 
 private struct XHSFrostedSurface<S: InsettableShape>: View {

@@ -1,6 +1,7 @@
 import Foundation
 import Photos
 import Combine
+import UIKit
 
 struct LibraryMedia: Identifiable, Hashable {
     let id: String
@@ -64,14 +65,14 @@ struct LibraryNote: Identifiable, Hashable {
     var authorRedID: String? = nil
     var noteID: String? = nil
     var publishedAt: Date? = nil
+    var profileURL: URL? = nil
 
     /// A note saved without media is still a note. It keeps its text, author and
     /// source, and the feed renders it as a summary card instead of a cover.
     var isTextOnly: Bool { media.isEmpty }
 
     /// Whether the stored author is a real identity or just the placeholder the
-    /// feed shows. `authorKey` cannot answer this: the placeholder text is a
-    /// non-empty author name, so it would look like a valid author.
+    /// feed shows.
     var hasKnownAuthor: Bool {
         let trimmed = author.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -80,15 +81,31 @@ struct LibraryNote: Identifiable, Hashable {
     }
 
     var authorProfileURL: URL? {
-        guard let authorID, !authorID.isEmpty else { return nil }
+        if let profileURL { return profileURL }
+        guard let authorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !authorID.isEmpty else {
+            return nil
+        }
         return URL(string: "https://www.xiaohongshu.com/user/profile")?.appendingPathComponent(authorID)
     }
 
     /// The stable key used for author grouping, remarks and collection filters.
+    /// Returns `nil` for placeholder authors so unknown notes are not merged
+    /// or remarked together.
     var authorKey: String? {
-        if let authorID, !authorID.isEmpty { return authorID }
+        guard hasKnownAuthor else { return nil }
+        if let authorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !authorID.isEmpty {
+            return authorID
+        }
         let trimmed = author.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func displayAuthor(remark: String?) -> String {
+        guard hasKnownAuthor else { return author }
+        if let trimmed = remark?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return trimmed
+        }
+        return author
     }
 
     var cover: LibraryMedia? { media.first }
@@ -162,7 +179,8 @@ enum NoteLibrary {
                 topics: metadata?.topics ?? [], sourceURL: task.resolvedNote?.canonicalURL ?? URL(string: task.normalizedURL),
                 date: task.createdAt, media: available, authorID: metadata?.userId, authorRedID: metadata?.redId,
                 noteID: task.resolvedNote?.noteID,
-                publishedAt: metadata?.publishedAt
+                publishedAt: metadata?.publishedAt,
+                profileURL: metadata?.profileURL
             ))
         }
         for asset in media where !used.contains(asset.id) {
@@ -338,5 +356,148 @@ final class NoteLibraryPreferences: ObservableObject {
 
     private func saveCollections() {
         defaults.set(try? JSONEncoder().encode(collections), forKey: "library.collections")
+    }
+}
+
+/// Opens Xiaohongshu author profiles and non-Universal-Link note URLs directly
+/// in the Xiaohongshu app via its `xhsdiscover://` scheme, falling back to the
+/// web URL when the app is unavailable.
+enum XHSAppLink {
+    private static let preservedQueryNames: Set<String> = ["xsec_token", "xsec_source"]
+
+    static func canonicalAuthorWebURL(userID: String?, profileURL: URL?) -> URL? {
+        if let profileURL { return profileURL }
+        guard let uid = normalizedIdentifier(userID) else { return nil }
+        return URL(string: "https://www.xiaohongshu.com/user/profile")?.appendingPathComponent(uid)
+    }
+
+    static func authorAppURL(userID: String?, profileURL: URL?) -> URL? {
+        let uid = normalizedIdentifier(userID) ?? profileURL.flatMap(extractUserID(from:))
+        guard let uid else { return nil }
+        return makeDeepLink(host: "user", identifier: uid, preservingQueryFrom: profileURL)
+    }
+
+    /// Returns a `xhsdiscover://item/<noteID>` URL when `sourceURL` is a web
+    /// route (such as `/explore/<id>` or `/user/profile/<uid>/<id>`) that
+    /// Xiaohongshu does not register for Universal Links. Universal-Link routes
+    /// (`/discovery/item/*` and `xhslink.com/*`) return `nil` so iOS hands them
+    /// to Xiaohongshu natively without discarding short-link tokens.
+    static func noteAppURL(noteID: String?, sourceURL: URL?) -> URL? {
+        if let sourceURL, isUniversalLinkNoteURL(sourceURL) {
+            return nil
+        }
+        let resolvedID = normalizedIdentifier(noteID) ?? sourceURL.flatMap(extractNoteID(from:))
+        guard let resolvedID else { return nil }
+        return makeDeepLink(host: "item", identifier: resolvedID, preservingQueryFrom: sourceURL)
+    }
+
+    @MainActor
+    static func openAuthor(userID: String?, profileURL: URL?) {
+        guard let webURL = canonicalAuthorWebURL(userID: userID, profileURL: profileURL) else { return }
+        let appURL = authorAppURL(userID: userID, profileURL: profileURL)
+        open(appURL: appURL, fallback: webURL)
+    }
+
+    @MainActor
+    static func openNote(noteID: String?, sourceURL: URL) {
+        let appURL = noteAppURL(noteID: noteID, sourceURL: sourceURL)
+        open(appURL: appURL, fallback: sourceURL)
+    }
+
+    @MainActor
+    static func open(
+        appURL: URL?,
+        fallback webURL: URL,
+        opener: (@MainActor (URL, @escaping @Sendable (Bool) -> Void) -> Void)? = nil
+    ) {
+        let performOpen: @MainActor (URL, @escaping @Sendable (Bool) -> Void) -> Void = opener ?? { url, completion in
+            UIApplication.shared.open(url, options: [:], completionHandler: completion)
+        }
+        guard let appURL else {
+            performOpen(webURL) { _ in }
+            return
+        }
+        // Do not gate on `UIApplication.shared.canOpenURL`: inside container
+        // hosts such as LiveContainer, `canOpenURL` checks the host app's
+        // Info.plist and returns false even when `open(_:options:completionHandler:)`
+        // launches Xiaohongshu directly.
+        performOpen(appURL) { success in
+            guard !success else { return }
+            Task { @MainActor in
+                performOpen(webURL) { _ in }
+            }
+        }
+    }
+
+    private static func normalizedIdentifier(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func extractUserID(from url: URL) -> String? {
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard parts.count >= 3,
+              parts[0].lowercased() == "user",
+              parts[1].lowercased() == "profile" else {
+            return nil
+        }
+        return normalizedIdentifier(parts[2])
+    }
+
+    private static func extractNoteID(from url: URL) -> String? {
+        let parts = url.pathComponents.filter { $0 != "/" }
+        if parts.count >= 2, parts[0].lowercased() == "explore" {
+            return normalizedIdentifier(parts[1])
+        }
+        if parts.count >= 4,
+           parts[0].lowercased() == "user",
+           parts[1].lowercased() == "profile" {
+            return normalizedIdentifier(parts[3])
+        }
+        if parts.count >= 3,
+           parts[0].lowercased() == "discovery",
+           parts[1].lowercased() == "item" {
+            return normalizedIdentifier(parts[2])
+        }
+        return nil
+    }
+
+    private static func isUniversalLinkNoteURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        if host == "xhslink.com" || host.hasSuffix(".xhslink.com") {
+            return true
+        }
+        if host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com") {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 3,
+               parts[0].lowercased() == "discovery",
+               parts[1].lowercased() == "item" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func makeDeepLink(host: String, identifier: String, preservingQueryFrom sourceURL: URL?) -> URL? {
+        var components = URLComponents()
+        components.scheme = "xhsdiscover"
+        components.host = host
+        components.path = "/\(identifier)"
+        if let sourceURL,
+           let items = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false)?.queryItems {
+            let preserved = items.filter { item in
+                guard let value = item.value, !value.isEmpty else { return false }
+                return preservedQueryNames.contains(item.name.lowercased())
+            }
+            if !preserved.isEmpty {
+                components.queryItems = preserved
+            }
+        }
+        return components.url
     }
 }

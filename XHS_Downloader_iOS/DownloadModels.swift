@@ -199,6 +199,7 @@ enum TaskPhase: String, Codable, Sendable {
 
 struct TaskFocus: Identifiable, Hashable {
     let id: UUID
+    var animatedFromCard: Bool = false
 }
 
 /// Routes a tapped notification into the task centre. iOS delivers the tap to

@@ -206,6 +206,27 @@ final class NoteHeroGeometry: ObservableObject {
         return card.intersection(viewport).intersection(container.bounds)
     }
 
+    /// Returns candidate IDs that currently have a visibly intersecting image or
+    /// card frame inside the active scroll viewport, ordered top-to-bottom then
+    /// left-to-right.
+    func visibleMediaIDs(from candidates: [String]) -> [String] {
+        guard let hostView = view("scroll", "feed") ?? anchors["scrollfeed"]?.view,
+              let window = hostView.window else {
+            return []
+        }
+        let viewport = frame("scroll", "feed", in: window) ?? window.bounds
+        let scored: [(id: String, minY: CGFloat, minX: CGFloat)] = candidates.compactMap { id in
+            guard let rect = frame("image", id, in: window) ?? frame("card", id, in: window),
+                  !rect.isEmpty else { return nil }
+            let visible = rect.intersection(viewport).intersection(window.bounds)
+            guard !visible.isNull, visible.width >= 20, visible.height >= 20 else { return nil }
+            return (id: id, minY: visible.minY, minX: visible.minX)
+        }
+        return scored
+            .sorted { abs($0.minY - $1.minY) > 12 ? $0.minY < $1.minY : $0.minX < $1.minX }
+            .map(\.id)
+    }
+
     func adoptStill(_ image: UIImage, for id: String) {
         guard let imageView = view("image", id) as? UIImageView else { return }
         imageView.image = image
@@ -227,6 +248,40 @@ enum NoteHeroReturnPolicy {
         canPageBackward: Bool
     ) -> Bool {
         inMediaPager && canPageBackward && leadingDistance > leadingEdgeThreshold
+    }
+}
+
+/// Decides which media item bridges seamlessly from `TaskDetailView`'s Files
+/// grid into `NoteReaderView` when tapping the top-bar Read shortcut.
+enum TaskDetailHeroBridge {
+    struct Selection: Equatable {
+        let mediaID: String?
+        let animatedFromTile: Bool
+    }
+
+    static func select(
+        isFilesSection: Bool,
+        orderedMediaIDs: [String],
+        visibleMediaIDs: [String],
+        lastInteractedMediaID: String?
+    ) -> Selection {
+        guard !orderedMediaIDs.isEmpty else {
+            return Selection(mediaID: nil, animatedFromTile: false)
+        }
+        guard isFilesSection, !visibleMediaIDs.isEmpty else {
+            return Selection(mediaID: orderedMediaIDs.first, animatedFromTile: false)
+        }
+        let visibleSet = Set(visibleMediaIDs)
+        if let last = lastInteractedMediaID, visibleSet.contains(last) {
+            return Selection(mediaID: last, animatedFromTile: true)
+        }
+        if let first = orderedMediaIDs.first, visibleSet.contains(first) {
+            return Selection(mediaID: first, animatedFromTile: true)
+        }
+        if let topVisible = visibleMediaIDs.first(where: { orderedMediaIDs.contains($0) }) {
+            return Selection(mediaID: topVisible, animatedFromTile: true)
+        }
+        return Selection(mediaID: orderedMediaIDs.first, animatedFromTile: false)
     }
 }
 

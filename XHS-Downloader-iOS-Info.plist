@@ -7,6 +7,10 @@
         <key>CFBundleURLName</key><string>com.neoruaa.xhsdn.import</string>
         <key>CFBundleURLSchemes</key><array><string>xhsdn</string></array>
     </dict></array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>xhsdiscover</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoadsInWebContent</key>

@@ -516,7 +516,7 @@ actor BackupService {
 
     func usage(previewCacheBytes: Int64) -> StorageUsage {
         var usage = StorageUsage()
-        usage.previews = previewCacheBytes
+        usage.previews = previewCacheBytes + Self.size(of: MediaDiskThumbnailCache.defaultDirectory)
         usage.avatars = Self.size(of: Self.supportDirectory("AuthorAvatars"))
         usage.pending = Self.size(of: Self.supportDirectory("Transfers"))
         return usage
@@ -524,6 +524,7 @@ actor BackupService {
 
     func clearPreviews() async {
         await ArchiveMediaLoader.shared.clearThumbnails()
+        await MediaDiskThumbnailCache.shared.removeAll()
         URLCache.shared.removeAllCachedResponses()
     }
 

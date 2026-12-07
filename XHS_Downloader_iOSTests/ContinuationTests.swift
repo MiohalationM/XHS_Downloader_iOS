@@ -402,9 +402,10 @@ struct ContinuationTests {
         // Component order must not turn an archived Live Photo into a video.
         let id = "file:" + copiedMotion.path + "\n" + copiedStill.path
         let thumbnail = try await ArchiveMediaLoader.shared.image(identifier: id, thumbnail: true)
-        #expect(max(thumbnail.size.width, thumbnail.size.height) <= 600)
+        let maxThumbnailEdge = max(thumbnail.size.width, thumbnail.size.height)
+        #expect(maxThumbnailEdge <= MediaThumbnailSizing.defaultMaxLongEdge)
         let original = try await ArchiveMediaLoader.shared.image(identifier: id, thumbnail: false)
-        #expect(max(original.size.width, original.size.height) > 600)
+        #expect(max(original.size.width, original.size.height) > maxThumbnailEdge)
         let controller = PhotosMediaController(identifier: id, initialImage: original, backgroundColor: .black,
             onOpen: nil, canvasIdentifier: "file-live-canvas", heroGeometry: nil, cardGeometry: nil, cardID: nil)
         controller.loadViewIfNeeded()

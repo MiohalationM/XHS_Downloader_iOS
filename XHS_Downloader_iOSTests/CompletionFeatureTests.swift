@@ -509,9 +509,9 @@ struct NoteLibraryFeatureTests {
         task.mediaAssets = [MediaAssetRecord(localIdentifier: "x", fileName: "a.heic", isVideo: false)]
         let note = NoteLibrary.notes(tasks: [task], media: [LibraryMedia(id: "x")]).first
         #expect(note?.noteID == "abc")
-        // Without an author identity the display placeholder becomes the group
-        // key, so remarks and filters still have something stable to attach to.
-        #expect(note?.authorKey == L10n.text("feed.author.unknown"))
+        // Placeholder authors must not share an authorKey, so unknown notes are
+        // never grouped or remarked together.
+        #expect(note?.authorKey == nil)
     }
 }
 

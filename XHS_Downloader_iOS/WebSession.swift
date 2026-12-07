@@ -114,12 +114,47 @@ final class WebSession: ObservableObject {
     static let shared = WebSession()
     @Published private(set) var account: SignedInAccount?
     let dataStore = WKWebsiteDataStore.default()
+    private var hasSynchronized = false
+    private var syncTask: Task<Void, Never>?
+
     init() {
         if let data = UserDefaults.standard.data(forKey: "session.account") {
             account = try? JSONDecoder().decode(SignedInAccount.self, from: data)
         }
     }
+
+    /// Ensures WebKit cookies have been copied to `HTTPCookieStorage.shared` at
+    /// least once. Concurrent callers share the in-flight sync task so startup
+    /// bursts do not duplicate cookie enumeration.
+    func ensureSynchronized() async {
+        if hasSynchronized { return }
+        if let syncTask {
+            await syncTask.value
+            return
+        }
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performSynchronize()
+        }
+        syncTask = task
+        await task.value
+        if syncTask == task { syncTask = nil }
+    }
+
     func synchronize() async {
+        if let syncTask {
+            await syncTask.value
+        }
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performSynchronize()
+        }
+        syncTask = task
+        await task.value
+        if syncTask == task { syncTask = nil }
+    }
+
+    private func performSynchronize() async {
         let cookies = await dataStore.httpCookieStore.allCookies()
         let trustedCookies = cookies.filter { Self.trusted($0.domain) }
         struct CookieKey: Hashable { let domain: String; let path: String; let name: String }
@@ -133,6 +168,7 @@ final class WebSession: ObservableObject {
         for cookie in trustedCookies {
             HTTPCookieStorage.shared.setCookie(cookie)
         }
+        hasSynchronized = true
     }
     nonisolated static func trusted(_ host: String) -> Bool {
         let host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -185,6 +221,7 @@ final class WebSession: ObservableObject {
         }
     }
     func logout() async {
+        await syncTask?.value
         let cookies = await dataStore.httpCookieStore.allCookies()
         for cookie in cookies where Self.trusted(cookie.domain) {
             await dataStore.httpCookieStore.deleteCookie(cookie)
@@ -197,6 +234,7 @@ final class WebSession: ObservableObject {
         await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: own)
         for host in SessionVault.hosts { try? SessionVault.set("", host: host) }
         account = nil
+        hasSynchronized = false
         UserDefaults.standard.removeObject(forKey: "session.account")
     }
 }
@@ -205,17 +243,85 @@ final class WebSession: ObservableObject {
 /// pacer belongs to one downloader: unrelated tasks (and test fixtures) must not
 /// queue behind each other's reservations. An interval of zero means "no
 /// pacing", and must not reserve a slot either.
+///
+/// Waiters acquire turns in FIFO order and `lastAllowed` only advances once a
+/// caller completes its wait uncancelled, so cancelled tasks never leak future
+/// pacing slots.
 actor RequestPacer {
     static let shared = RequestPacer()
-    private var next = Date.distantPast
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var lastAllowed = Date.distantPast
+    private var isActive = false
+    private var waiters: [Waiter] = []
+
     func wait(interval: Double) async throws {
         try Task.checkCancellation()
-        let interval = max(0, min(30, interval))
-        guard interval > 0 else { return }
-        let now = Date()
-        let start = max(now, next)
-        next = start.addingTimeInterval(interval)
-        if start > now { try await Task.sleep(for: .seconds(start.timeIntervalSince(now))) }
-        try Task.checkCancellation()
+        let clamped = max(0, min(30, interval))
+        guard clamped > 0 else { return }
+
+        try await acquireTurn()
+        do {
+            try Task.checkCancellation()
+            let now = Date()
+            let earliest = lastAllowed.addingTimeInterval(clamped)
+            if earliest > now {
+                try await Task.sleep(for: .seconds(earliest.timeIntervalSince(now)))
+            }
+            try Task.checkCancellation()
+            lastAllowed = Date()
+            releaseTurn()
+        } catch {
+            releaseTurn()
+            throw error
+        }
+    }
+
+    private func acquireTurn() async throws {
+        if !isActive {
+            try Task.checkCancellation()
+            isActive = true
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.enqueueWaiter(id: id, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func enqueueWaiter(id: UUID, continuation: CheckedContinuation<Void, Error>) {
+        if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if !isActive {
+            isActive = true
+            continuation.resume()
+            return
+        }
+        waiters.append(Waiter(id: id, continuation: continuation))
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseTurn() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+        } else {
+            isActive = false
+        }
     }
 }

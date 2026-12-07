@@ -1207,6 +1207,8 @@ private struct StorageSettingsView: View {
 
                 Button {
                     Task {
+                        MediaThumbnailCache.shared.removeAll()
+                        MediaPreviewImages.shared.removeAll()
                         await BackupService.shared.clearPreviews()
                         await refreshStorage()
                         statusMessage = L10n.text("settings.storage.cleared")
@@ -1217,6 +1219,71 @@ private struct StorageSettingsView: View {
                 }
             } header: {
                 Text(L10n.text("settings.group.storage"))
+            }
+
+            Section {
+                if let progress = coordinator.metadataRepairProgress, progress.isRunning {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(L10n.format("library.metadata.repairing", progress.completed, progress.total))
+                                .font(.subheadline.weight(.medium).monospacedDigit())
+                                .contentTransition(.numericText())
+                            Spacer(minLength: 8)
+                            Button(role: .destructive) {
+                                coordinator.cancelMetadataRepair()
+                                AppFeedback.play(.deactivation)
+                            } label: {
+                                Text(L10n.text("common.cancel"))
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("settings-repair-metadata-cancel")
+                        }
+                        if progress.total > 0 {
+                            CapsuleProgressBar(value: Double(progress.completed) / Double(progress.total), tint: .coral, height: 5)
+                        }
+                        Text(L10n.format("library.metadata.repair_summary", progress.updated, progress.failed))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    let repairableCount = coordinator.repairableMetadataCount
+                    Button {
+                        coordinator.repairAllMissingMetadata()
+                        AppFeedback.play(.confirmation)
+                    } label: {
+                        HStack {
+                            Label(L10n.text("library.metadata.repair_all"), systemImage: "arrow.triangle.2.circlepath")
+                            Spacer(minLength: 8)
+                            if repairableCount > 0 {
+                                Text(L10n.format("settings.storage.repair_metadata_count", repairableCount))
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(Color.coral)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.coral.opacity(0.12), in: Capsule())
+                            } else {
+                                Text(L10n.text("library.metadata.up_to_date"))
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(repairableCount == 0 || isWorking)
+                    .accessibilityIdentifier("settings-repair-metadata")
+
+                    if let progress = coordinator.metadataRepairProgress, !progress.isRunning, progress.total > 0 {
+                        Label(L10n.format("library.metadata.repair_summary", progress.updated, progress.failed),
+                              systemImage: progress.failed == 0 ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(progress.failed == 0 ? .green : .orange)
+                    }
+                }
+            } header: {
+                Text(L10n.text("settings.storage.repair_metadata"))
             }
 
             Section {

@@ -8,7 +8,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-iOS%2017.0%2B-FF2442?style=flat-square&logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 [![Swift](https://img.shields.io/badge/Swift-SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white)](https://swift.org/)
-[![Version](https://img.shields.io/badge/Version-1.0-0A84FF?style=flat-square)](https://github.com/MiohalationM/XHS_Downloader_iOS/releases)
+[![Version](https://img.shields.io/badge/Version-1.1-0A84FF?style=flat-square)](https://github.com/MiohalationM/XHS_Downloader_iOS/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
 [功能特性](#-功能特性) · [页面截图](#-页面截图) · [安装与使用](#-安装与使用) · [源码构建](#-源码构建) · [上游致谢与协议](#-上游致谢与开源协议)
@@ -33,8 +33,8 @@
   - 支持「下载前选择」模式，先加载预览再勾选保存，等待选择不阻塞其他任务。
   - 基于后台 `URLSession` 实现断点续传、实时字节与速度显示、HTTP/媒体真实格式校验、暂停/继续与失败重试。
 - **双列瀑布流笔记库与沉浸阅读**：
-  - 按笔记展示双列瀑布流（iPad 与横屏自动增加列数），支持喜欢/收藏（仅本地保存）、类型筛选及标题/正文/作者/话题搜索。
-  - 连续展开动画进入详情，支持全屏双指缩放、双击放大、实况长按播放、下拉及左边缘侧滑返回，以及批量多选分享/导出/删除。
+  - 按笔记展示双列瀑布流（iPad 与横屏自动增加列数），支持喜欢/收藏（仅本地保存）、类型筛选、标题/正文/作者/话题搜索，以及冷启动静默预热与持久化磁盘视网膜缩略图缓存。
+  - 连续展开动画进入详情，支持任务详情页容器缩放与顶部「阅读」快捷图片桥接直达阅读器、小红书 App 直跳作者主页与原笔记、旧版图文拆散记录自动对账合并、缺失元数据按需/批量补全，以及全屏双指缩放、实况长按播放与批量多选分享/导出/删除。
 - **双存储位置与完整备份**：
   - 支持保存至系统相册（“小红书下载器”相册，兼容有限照片访问权限）或 **Files 文件夹**（持久化目录授权，支持重新授权）。
   - 支持导出诊断信息（自动脱敏 Cookie 与代理凭据）及应用记录备份恢复。

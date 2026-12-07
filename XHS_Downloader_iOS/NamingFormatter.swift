@@ -177,7 +177,7 @@ enum NamingFormatter {
         }
     }
 
-    private static func sanitize(_ value: String?, allowHyphen: Bool = false, maxUTF8Bytes: Int = 150) -> String? {
+    static func sanitize(_ value: String?, allowHyphen: Bool = false, maxUTF8Bytes: Int = 150) -> String? {
         guard var value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
             return nil
         }

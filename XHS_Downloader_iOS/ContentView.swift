@@ -16,6 +16,10 @@ struct ContentView: View {
     @State private var filter: TaskFilter = .all
     @State private var search = ""
     @State private var selectedTab = 0
+    @StateObject private var mediaLibrary = MediaLibraryModel()
+    @State private var pendingLibraryNoteKey: String?
+    @State private var pendingLibraryTopic: String?
+    @Namespace private var taskTransition
     @State private var showsManualInput = false
     @State private var showsWebCapture = false
     @State private var pendingManualImport: (String, ImportRequest.Behavior)?
@@ -40,6 +44,16 @@ struct ContentView: View {
         }
         .onChange(of: coordinator.focusedTask) { _, focus in
             if focus != nil { selectedTab = 0 }
+        }
+        .onChange(of: selectedTab) { _, tab in
+            if tab == 1, coordinator.isLoaded {
+                let ids = coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier)
+                Task { await mediaLibrary.reloadIfNeededOnForeground(legacyIdentifiers: ids) }
+            }
+        }
+        .task(id: coordinator.isLoaded) {
+            guard coordinator.isLoaded else { return }
+            await mediaLibrary.prewarmIfAuthorized(coordinator: coordinator)
         }
         .onChange(of: shouldKeepAwake, initial: true) { _, keepAwake in
             UIApplication.shared.isIdleTimerDisabled = keepAwake
@@ -113,15 +127,49 @@ struct ContentView: View {
         NavigationStack {
             taskCenter
                 .navigationDestination(item: focusedTask) { focus in
-                    TaskDetailView(taskID: focus.id, coordinator: coordinator)
+                    TaskDetailView(
+                        taskID: focus.id,
+                        coordinator: coordinator,
+                        mediaLibrary: mediaLibrary,
+                        onOpenInLibrary: { noteKey in
+                            openLibraryNote(key: noteKey)
+                        },
+                        onOpenTopic: { topic in
+                            openLibraryTopic(topic)
+                        }
+                    )
+                    .xhsNavigationZoom(
+                        enabled: focus.animatedFromCard && !reduceMotion,
+                        id: focus.id,
+                        in: taskTransition
+                    )
                 }
         }
         .tint(.coral)
     }
 
     private var libraryTab: some View {
-        MediaLibraryView(coordinator: coordinator)
-            .tint(.coral)
+        MediaLibraryView(
+            coordinator: coordinator,
+            model: mediaLibrary,
+            pendingOpenNoteKey: $pendingLibraryNoteKey,
+            pendingSearchTopic: $pendingLibraryTopic
+        )
+        .tint(.coral)
+    }
+
+    private func openLibraryNote(key: String) {
+        pendingLibraryNoteKey = key
+        selectedTab = 1
+        coordinator.focusedTask = nil
+        AppFeedback.play(.navigation)
+    }
+
+    private func openLibraryTopic(_ topic: String) {
+        pendingLibraryTopic = topic
+        selectedTab = 1
+        coordinator.focusedTask = nil
+        AppFeedback.play(.navigation)
     }
 
     private var settingsTab: some View {
@@ -301,8 +349,9 @@ struct ContentView: View {
         // `List` never flashes UIKit's default 10pt selection highlight behind
         // the 26pt rounded card while keeping `.swipeActions` intact.
         TaskCardView(task: task, coordinator: coordinator)
+            .xhsCardTransitionSource(id: task.id, in: taskTransition, cornerRadius: XHSDesign.cardRadius)
             .onTapGesture {
-                coordinator.focusedTask = TaskFocus(id: task.id)
+                coordinator.focusedTask = TaskFocus(id: task.id, animatedFromCard: true)
                 AppFeedback.play(.navigation)
             }
             .listRowBackground(Color.clear)
@@ -310,7 +359,7 @@ struct ContentView: View {
             .listRowInsets(EdgeInsets())
             .accessibilityElement(children: .contain)
             .accessibilityAction {
-                coordinator.focusedTask = TaskFocus(id: task.id)
+                coordinator.focusedTask = TaskFocus(id: task.id, animatedFromCard: true)
                 AppFeedback.play(.navigation)
             }
             .accessibilityIdentifier("task-row-\(task.id.uuidString)")
@@ -944,7 +993,11 @@ private struct TaskCoverThumbnail: View {
 
     private func load() async {
         guard let identifier else { image = nil; return }
-        if let cached = MediaPreviewImages.shared.image(for: identifier) { image = cached; return }
+        if let cached = MediaPreviewImages.shared.image(for: identifier)
+            ?? MediaThumbnailCache.shared.image(for: identifier) {
+            image = cached
+            return
+        }
         image = nil
         let loaded: UIImage?
         if identifier.hasPrefix("file:") {
@@ -1159,10 +1212,20 @@ private struct ContentUnavailableCard: View {
 private struct TaskDetailView: View {
     let taskID: UUID
     @ObservedObject var coordinator: DownloadCoordinator
+    @ObservedObject var mediaLibrary: MediaLibraryModel
+    var onOpenInLibrary: ((String) -> Void)? = nil
+    var onOpenTopic: ((String) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var section = 0
     @StateObject private var presentation = MediaPresentation()
+    @StateObject private var readerPresentation = MediaPresentation()
+    @StateObject private var detailHeroGeometry = NoteHeroGeometry()
+    @StateObject private var readerHeroGeometry = NoteHeroGeometry()
+    @State private var openedReaderNote: LibraryNote?
+    @State private var openedReaderInitialMediaID: String?
+    @State private var lastInteractedMediaID: String?
     @Namespace private var previewTransition
+    @Namespace private var readerPreviewTransition
     @State private var confirmsPhotoDeletion = false
     @State private var archiveShare: MediaShareFiles?
     @State private var archiveShareDirectory: URL?
@@ -1171,6 +1234,7 @@ private struct TaskDetailView: View {
     @State private var showsShare = false
     @State private var copiedCaption = false
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var assetDimensions: [String: CGSize] = [:]
 
     private var task: DownloadTaskRecord? {
         coordinator.tasks.first { $0.id == taskID }
@@ -1201,43 +1265,26 @@ private struct TaskDetailView: View {
                     }
                     .padding()
                 }
+                .task(id: task.mediaAssets.map(\.localIdentifier)) {
+                    await loadMissingAssetDimensions(for: task.mediaAssets)
+                    syncDetailHeroPresence(for: task)
+                }
+                .onChange(of: section) { _, _ in
+                    syncDetailHeroPresence(for: task)
+                }
+                .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "scroll", id: "feed"))
                 .background { GlassBackdrop(color: .coral, intensity: 0.7) }
                 .selectionFeedback(section)
                 .navigationTitle(task.title.isEmpty ? L10n.text("detail.title") : task.title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Menu {
-                            if let url = URL(string: task.normalizedURL) {
-                                Link(destination: url) {
-                                    Label(L10n.text("detail.open_note"), systemImage: "safari")
-                                }
-                                Button {
-                                    coordinator.copyToClipboard(task.normalizedURL)
-                                } label: {
-                                    Label(L10n.text("detail.copy_link"), systemImage: "link")
-                                }
-                                Link(destination: task.resolvedNote?.metadata.profileURL ?? url) {
-                                    Label(L10n.text("detail.open_web"), systemImage: "globe")
-                                }
-                            }
-                            if hasFailedResources(task) {
-                                Button {
-                                    coordinator.retryFailedResources(taskID: task.id)
-                                } label: {
-                                    Label(L10n.text("detail.retry_failed"), systemImage: "arrow.clockwise")
-                                }
-                            }
-                            Button {
-                                showsShare = true
-                                AppFeedback.play(.navigation)
-                            } label: {
-                                Label(L10n.text("common.share"), systemImage: "square.and.arrow.up")
-                            }
-                            .disabled(shareItems(task).isEmpty)
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
+                    if canOpenNoteReader(for: task) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            detailReadButton(for: task)
                         }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        detailToolbarMenu(for: task)
                     }
                 }
                 .sheet(isPresented: $showsShare) {
@@ -1245,11 +1292,22 @@ private struct TaskDetailView: View {
                 }
                 .fullScreenCover(item: $presentation.selection) { selection in
                     MediaViewer(identifiers: selection.identifiers, initialIdentifier: selection.id,
-                                initialImage: selection.image, transition: previewTransition)
+                                initialImage: selection.image, transition: previewTransition,
+                                onSelect: { id in lastInteractedMediaID = id })
                         .presentationBackground(.black)
+                }
+                .background {
+                    readerHeroBackground(for: task)
+                }
+                .onChange(of: readerPresentation.errorMessage) { _, message in
+                    if let message {
+                        presentation.errorMessage = message
+                        readerPresentation.errorMessage = nil
+                    }
                 }
                 .onDisappear {
                     presentation.cancel()
+                    readerPresentation.cancel()
                     copyResetTask?.cancel()
                     copyResetTask = nil
                     archiveShareTask?.cancel()
@@ -1276,6 +1334,117 @@ private struct TaskDetailView: View {
         }
     }
 
+    private func detailReadButton(for task: DownloadTaskRecord) -> some View {
+        Button {
+            openNoteReader(for: task)
+        } label: {
+            if readerPresentation.loadingSourceKey != nil {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label(L10n.text("detail.read"), systemImage: "book.pages")
+                    .labelStyle(.titleAndIcon)
+                    .font(.subheadline.weight(.semibold))
+            }
+        }
+        .accessibilityLabel(L10n.text("detail.open_in_library"))
+        .accessibilityIdentifier("detail-open-reader")
+    }
+
+    private func detailToolbarMenu(for task: DownloadTaskRecord) -> some View {
+        Menu {
+            if let noteKey = matchingLibraryNoteKey(for: task), let onOpenInLibrary {
+                Button {
+                    onOpenInLibrary(noteKey)
+                } label: {
+                    Label(L10n.text("detail.reveal_in_library"), systemImage: "photo.on.rectangle.angled")
+                }
+            }
+            if let url = URL(string: task.normalizedURL) {
+                Button {
+                    AppFeedback.play(.navigation)
+                    XHSAppLink.openNote(
+                        noteID: task.resolvedNote?.noteID,
+                        sourceURL: task.resolvedNote?.canonicalURL ?? url
+                    )
+                } label: {
+                    Label(L10n.text("detail.open_note"), systemImage: "arrow.up.forward.app")
+                }
+                if let authorProfileURL = authorProfileURL(for: task) {
+                    Button {
+                        AppFeedback.play(.navigation)
+                        XHSAppLink.openAuthor(
+                            userID: task.resolvedNote?.metadata.userId,
+                            profileURL: authorProfileURL
+                        )
+                    } label: {
+                        Label(L10n.text("detail.open_author"), systemImage: "person.crop.circle")
+                    }
+                }
+                Button {
+                    coordinator.copyToClipboard(task.normalizedURL)
+                } label: {
+                    Label(L10n.text("detail.copy_link"), systemImage: "link")
+                }
+                Link(destination: url) {
+                    Label(L10n.text("detail.open_web"), systemImage: "globe")
+                }
+            }
+            if hasFailedResources(task) {
+                Button {
+                    coordinator.retryFailedResources(taskID: task.id)
+                } label: {
+                    Label(L10n.text("detail.retry_failed"), systemImage: "arrow.clockwise")
+                }
+            }
+            Button {
+                showsShare = true
+                AppFeedback.play(.navigation)
+            } label: {
+                Label(L10n.text("common.share"), systemImage: "square.and.arrow.up")
+            }
+            .disabled(shareItems(task).isEmpty)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+    }
+
+    private func readerHeroBackground(for task: DownloadTaskRecord) -> some View {
+        let liveReaderNote = resolvedLibraryNote(for: task) ?? openedReaderNote
+        return NoteHeroPresentation(
+            item: $readerPresentation.selection,
+            card: true,
+            source: detailHeroGeometry,
+            destination: readerHeroGeometry,
+            preview: { $0.id.hasPrefix("text:") ? nil : $0.image },
+            contentRevision: AnyHashable(liveReaderNote),
+            onDismiss: { syncDetailHeroPresence(for: task) }
+        ) { selected, close in
+            if let note = liveReaderNote {
+                NoteReaderView(
+                    note: note,
+                    initialImage: selected.image,
+                    coordinator: coordinator,
+                    namespace: readerPreviewTransition,
+                    heroGeometry: readerHeroGeometry,
+                    onClose: close,
+                    onDelete: { ids in
+                        try await deleteReaderMedia(ids, fromNoteID: note.id)
+                    },
+                    onCopy: coordinator.copyToClipboard,
+                    onTopic: { topic in
+                        onOpenTopic?(topic)
+                    },
+                    initialSelectedID: openedReaderInitialMediaID,
+                    heroMatchByMediaID: true,
+                    onSelectedMediaChange: { newMediaID in
+                        handleReaderMediaChange(newMediaID, task: task)
+                    }
+                )
+            }
+        }
+    }
+
     private func masonryColumns(for assets: [MediaAssetRecord]) -> [[MediaAssetRecord]] {
         var columns: [[MediaAssetRecord]] = [[], []]
         var estimatedHeights: [CGFloat] = [0, 0]
@@ -1289,39 +1458,87 @@ private struct TaskDetailView: View {
     }
 
     private func thumbnailAspectRatio(for asset: MediaAssetRecord) -> CGFloat {
-        var width = asset.pixelWidth
-        var height = asset.pixelHeight
-
-        if (width == nil || height == nil), !asset.localIdentifier.hasPrefix("file:") {
-            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            if (status == .authorized || status == .limited),
-               let photoAsset = PHAsset.fetchAssets(
-                   withLocalIdentifiers: [asset.localIdentifier],
-                   options: nil
-               ).firstObject {
-                width = photoAsset.pixelWidth
-                height = photoAsset.pixelHeight
-            }
-        }
-
-        guard let width, let height, width > 0, height > 0 else {
+        let width: CGFloat
+        let height: CGFloat
+        if let pixelWidth = asset.pixelWidth, let pixelHeight = asset.pixelHeight,
+           pixelWidth > 0, pixelHeight > 0 {
+            width = CGFloat(pixelWidth)
+            height = CGFloat(pixelHeight)
+        } else if let cached = assetDimensions[asset.localIdentifier],
+                  cached.width > 0, cached.height > 0 {
+            width = cached.width
+            height = cached.height
+        } else {
             return asset.isVideo ? 9 / 16 : 1
         }
-        return min(max(CGFloat(width) / CGFloat(height), 0.5), 1.8)
+        return min(max(width / height, 0.5), 1.8)
+    }
+
+    private func loadMissingAssetDimensions(for assets: [MediaAssetRecord]) async {
+        let missingIDs = assets.compactMap { asset -> String? in
+            guard !asset.localIdentifier.hasPrefix("file:") else { return nil }
+            if let width = asset.pixelWidth, let height = asset.pixelHeight, width > 0, height > 0 {
+                return nil
+            }
+            guard assetDimensions[asset.localIdentifier] == nil else { return nil }
+            return asset.localIdentifier
+        }
+        guard !missingIDs.isEmpty else { return }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        let ids = Array(Set(missingIDs))
+        let fetchTask = Task.detached(priority: .userInitiated) { () -> [String: CGSize] in
+            var resolved: [String: CGSize] = [:]
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+            fetched.enumerateObjects { photoAsset, _, stop in
+                if Task.isCancelled {
+                    stop.pointee = true
+                    return
+                }
+                if photoAsset.pixelWidth > 0, photoAsset.pixelHeight > 0 {
+                    resolved[photoAsset.localIdentifier] = CGSize(
+                        width: photoAsset.pixelWidth,
+                        height: photoAsset.pixelHeight
+                    )
+                }
+            }
+            return resolved
+        }
+        let resolved = await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
+        }
+        guard !Task.isCancelled, !resolved.isEmpty else { return }
+        var updated = assetDimensions
+        for (id, size) in resolved {
+            updated[id] = size
+        }
+        assetDimensions = updated
     }
 
     private func mediaTile(_ asset: MediaAssetRecord) -> some View {
-        Button {
-            presentation.open(asset.localIdentifier, identifiers: task?.mediaAssets.map(\.localIdentifier) ?? [asset.localIdentifier])
+        let mediaID = mediaIdentifier(for: asset)
+        let allIDs = task?.mediaAssets.map(mediaIdentifier(for:)) ?? [mediaID]
+        return Button {
+            lastInteractedMediaID = mediaID
+            presentation.open(
+                mediaID,
+                identifiers: allIDs,
+                sourceKey: mediaID
+            )
         } label: {
             VStack(spacing: 0) {
                 ZStack(alignment: .bottomTrailing) {
-                    PhotoAssetThumbnail(localIdentifier: asset.localIdentifier)
+                    PhotoAssetThumbnail(localIdentifier: mediaID)
                         .allowsHitTesting(false)
                         .aspectRatio(thumbnailAspectRatio(for: asset), contentMode: .fit)
-                        .xhsMatchedTransitionSource(id: asset.localIdentifier, in: previewTransition)
+                        .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "image", id: mediaID))
+                        .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "viewport", id: mediaID))
+                        .xhsMatchedTransitionSource(id: mediaID, in: previewTransition)
                         .overlay {
-                            if presentation.loadingIdentifier == asset.localIdentifier {
+                            if presentation.loadingSourceKey == mediaID ||
+                                presentation.loadingIdentifier == mediaID {
                                 ProgressView().tint(.white).padding(12)
                                     .background(.black.opacity(0.45), in: Circle())
                             }
@@ -1345,6 +1562,9 @@ private struct TaskDetailView: View {
                     .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
             }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "card", id: mediaID))
+            .opacity(detailHeroGeometry.concealedCardID == mediaID ? 0 : 1)
+            .animation(nil, value: detailHeroGeometry.concealedCardID)
         }
         .buttonStyle(PressableButtonStyle(scale: 0.975))
         .accessibilityIdentifier("detail-media-\(asset.localIdentifier)")
@@ -1765,37 +1985,227 @@ private struct TaskDetailView: View {
         if let url = URL(string: task.normalizedURL) { items.append(url) }
         return items
     }
+
+    private func authorProfileURL(for task: DownloadTaskRecord) -> URL? {
+        XHSAppLink.canonicalAuthorWebURL(
+            userID: task.resolvedNote?.metadata.userId,
+            profileURL: task.resolvedNote?.metadata.profileURL
+        )
+    }
+
+    private func matchingLibraryNoteKey(for task: DownloadTaskRecord) -> String? {
+        if let key = task.noteKey, coordinator.note(forKey: key) != nil {
+            return key
+        }
+        let primaryKey = StoredNote.key(noteID: task.resolvedNote?.noteID, url: task.normalizedURL)
+        if coordinator.note(forKey: primaryKey) != nil {
+            return primaryKey
+        }
+        if let canonical = task.resolvedNote?.canonicalURL.absoluteString {
+            let canonicalKey = StoredNote.key(noteID: task.resolvedNote?.noteID, url: canonical)
+            if coordinator.note(forKey: canonicalKey) != nil {
+                return canonicalKey
+            }
+        }
+        let mediaIDs = Set(task.mediaAssets.map(\.localIdentifier).filter { !$0.isEmpty })
+        if !mediaIDs.isEmpty,
+           let matched = coordinator.notes.first(where: { note in
+               note.mediaAssets.contains { mediaIDs.contains($0.localIdentifier) }
+           }) {
+            return matched.id
+        }
+        return nil
+    }
+
+    private func mediaIdentifier(for asset: MediaAssetRecord) -> String {
+        if !asset.localIdentifier.isEmpty {
+            if asset.localIdentifier.hasPrefix("file:") || asset.archivePaths.isEmpty {
+                return asset.localIdentifier
+            }
+            if mediaLibrary.assets.contains(where: { $0.localIdentifier == asset.localIdentifier }) {
+                return asset.localIdentifier
+            }
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            if (status == .authorized || status == .limited),
+               PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject != nil {
+                return asset.localIdentifier
+            }
+        }
+        if !asset.archivePaths.isEmpty {
+            return "file:" + asset.archivePaths.joined(separator: "\n")
+        }
+        return asset.localIdentifier
+    }
+
+    private func canOpenNoteReader(for task: DownloadTaskRecord) -> Bool {
+        if matchingLibraryNoteKey(for: task) != nil { return true }
+        let hasText = !task.noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(task.resolvedNote?.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return !task.mediaAssets.isEmpty || hasText
+    }
+
+    private func resolvedLibraryMedia(for identifiers: [String]) -> [LibraryMedia] {
+        var lookup: [String: LibraryMedia] = [:]
+        for asset in mediaLibrary.assets {
+            lookup[asset.localIdentifier] = LibraryMedia(asset: asset)
+        }
+        let missingPhotoIDs = identifiers.filter {
+            !$0.isEmpty && !$0.hasPrefix("file:") && lookup[$0] == nil
+        }
+        if !missingPhotoIDs.isEmpty {
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            if status == .authorized || status == .limited {
+                PHAsset.fetchAssets(withLocalIdentifiers: missingPhotoIDs, options: nil)
+                    .enumerateObjects { asset, _, _ in
+                        lookup[asset.localIdentifier] = LibraryMedia(asset: asset)
+                    }
+            }
+        }
+        return Array(lookup.values)
+    }
+
+    private func resolvedLibraryNote(for task: DownloadTaskRecord) -> LibraryNote? {
+        if let key = matchingLibraryNoteKey(for: task),
+           let stored = coordinator.note(forKey: key) {
+            let media = resolvedLibraryMedia(for: stored.mediaAssets.map(\.localIdentifier))
+            if let note = NoteLibrary.notes(
+                stored: [stored],
+                media: media,
+                hiddenMediaIDs: coordinator.hiddenMediaIDs
+            ).first(where: { $0.id == stored.id }) {
+                return note
+            }
+        }
+        let media = resolvedLibraryMedia(for: task.mediaAssets.map(\.localIdentifier))
+        return NoteLibrary.notes(tasks: [task], media: media).first { $0.id == task.id.uuidString }
+    }
+
+    private func syncDetailHeroPresence(for task: DownloadTaskRecord) {
+        if section == 0 {
+            detailHeroGeometry.pruneCards(keeping: Set(task.mediaAssets.map(mediaIdentifier(for:))))
+        } else {
+            detailHeroGeometry.pruneCards(keeping: [])
+        }
+    }
+
+    private func openNoteReader(for task: DownloadTaskRecord) {
+        guard let note = resolvedLibraryNote(for: task) else { return }
+        syncDetailHeroPresence(for: task)
+        let orderedIDs = note.identifiers
+        let visibleIDs = section == 0 ? detailHeroGeometry.visibleMediaIDs(from: orderedIDs) : []
+        let bridge = TaskDetailHeroBridge.select(
+            isFilesSection: section == 0,
+            orderedMediaIDs: orderedIDs,
+            visibleMediaIDs: visibleIDs,
+            lastInteractedMediaID: lastInteractedMediaID
+        )
+        openedReaderNote = note
+        openedReaderInitialMediaID = bridge.mediaID
+        detailHeroGeometry.title = note.title
+
+        guard let bridgeID = bridge.mediaID else {
+            detailHeroGeometry.selectedID = note.id
+            detailHeroGeometry.coverRatio = note.coverRatio
+            readerHeroGeometry.selectedID = note.id
+            AppFeedback.play(.navigation)
+            readerPresentation.selection = MediaViewerSelection(id: "text:" + note.id, identifiers: [], image: UIImage())
+            return
+        }
+
+        if !bridge.animatedFromTile {
+            detailHeroGeometry.pruneCards(keeping: [])
+        }
+        detailHeroGeometry.selectedID = bridgeID
+        if let matchedAsset = task.mediaAssets.first(where: { mediaIdentifier(for: $0) == bridgeID }) {
+            detailHeroGeometry.coverRatio = thumbnailAspectRatio(for: matchedAsset)
+        } else {
+            detailHeroGeometry.coverRatio = note.coverRatio
+        }
+        readerHeroGeometry.selectedID = bridgeID
+        let cachedBridgeImage = MediaPreviewImages.shared.image(for: bridgeID)
+            ?? MediaThumbnailCache.shared.image(for: bridgeID)
+        detailHeroGeometry.image = cachedBridgeImage
+        readerPresentation.open(
+            bridgeID,
+            identifiers: orderedIDs,
+            sourceKey: bridgeID,
+            fallbackImage: cachedBridgeImage
+        )
+    }
+
+    private func handleReaderMediaChange(_ newMediaID: String, task: DownloadTaskRecord) {
+        guard !newMediaID.isEmpty else { return }
+        lastInteractedMediaID = newMediaID
+        detailHeroGeometry.selectedID = newMediaID
+        readerHeroGeometry.selectedID = newMediaID
+        if let matchedAsset = task.mediaAssets.first(where: { mediaIdentifier(for: $0) == newMediaID }) {
+            detailHeroGeometry.coverRatio = thumbnailAspectRatio(for: matchedAsset)
+        }
+        let updatedImage = MediaPreviewImages.shared.image(for: newMediaID)
+            ?? MediaThumbnailCache.shared.image(for: newMediaID)
+        detailHeroGeometry.image = updatedImage
+        readerHeroGeometry.image = updatedImage
+    }
+
+    private func deleteReaderMedia(_ ids: Set<String>, fromNoteID: String) async throws {
+        let legacyIDs = coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier)
+        do {
+            try await coordinator.deleteMedia(ids, fromNoteID: fromNoteID)
+        } catch {
+            await mediaLibrary.load(legacyIdentifiers: legacyIDs)
+            throw error
+        }
+        await mediaLibrary.load(legacyIdentifiers: coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier))
+    }
 }
 
 struct PhotoAssetThumbnail: View {
     let localIdentifier: String
     var isActive: Bool = true
-    var targetPixelSize: CGFloat = 720
+    var targetPixelSize: CGFloat = MediaThumbnailSizing.defaultMinDisplayWidth
 
     private struct LoadKey: Equatable {
         let id: String
         let active: Bool
     }
 
-    @ObservedObject private var previews = MediaPreviewImages.shared
     @State private var image: UIImage?
+    @State private var loadedIdentifier: String?
     @State private var request: PHImageRequestID?
     @State private var generation = UUID()
+    @State private var showsLoadingSpinner = false
+    @State private var spinnerDelayTask: Task<Void, Never>?
     /// Set when the cover can never load (missing/unauthorized asset or a video
     /// with no extractable frame), so the card shows a placeholder instead of
     /// spinning forever.
     @State private var loadFailed = false
     @State private var isVideoFallback = false
 
-    init(localIdentifier: String, isActive: Bool = true, targetPixelSize: CGFloat = 720) {
+    init(
+        localIdentifier: String,
+        isActive: Bool = true,
+        targetPixelSize: CGFloat = MediaThumbnailSizing.defaultMinDisplayWidth
+    ) {
         self.localIdentifier = localIdentifier
         self.isActive = isActive
         self.targetPixelSize = targetPixelSize
+        let initialImage = isActive
+            ? (MediaPreviewImages.shared.image(for: localIdentifier) ?? MediaThumbnailCache.shared.image(for: localIdentifier))
+            : nil
+        _image = State(initialValue: initialImage)
+        _loadedIdentifier = State(initialValue: initialImage != nil ? localIdentifier : nil)
+    }
+
+    private var displayedImage: UIImage? {
+        guard isActive else { return nil }
+        if let preview = MediaPreviewImages.shared.image(for: localIdentifier) { return preview }
+        if loadedIdentifier == localIdentifier, let image { return image }
+        return MediaThumbnailCache.shared.image(for: localIdentifier)
     }
 
     var body: some View {
         Group {
-            if let image = previews.image(for: localIdentifier) ?? image {
+            if let image = displayedImage {
                 HDRImage(image: image, range: .constrainedHigh)
             } else if loadFailed {
                 Rectangle()
@@ -1809,7 +2219,9 @@ struct PhotoAssetThumbnail: View {
                 Rectangle()
                     .fill(Color(uiColor: .tertiarySystemFill))
                     .overlay {
-                        if isActive { ProgressView() }
+                        if isActive && showsLoadingSpinner {
+                            ProgressView()
+                        }
                     }
             }
         }
@@ -1822,25 +2234,55 @@ struct PhotoAssetThumbnail: View {
         cancel()
         guard isActive else {
             image = nil
+            loadedIdentifier = nil
             loadFailed = false
             return
         }
         let token = generation
+        let id = localIdentifier
         loadFailed = false
         isVideoFallback = false
-        if let prepared = previews.image(for: localIdentifier) {
-            image = prepared
+        if let cached = MediaPreviewImages.shared.image(for: id) ?? MediaThumbnailCache.shared.image(for: id) {
+            image = cached
+            loadedIdentifier = id
             return
         }
         image = nil
-        if localIdentifier.hasPrefix("file:") {
+        loadedIdentifier = nil
+
+        spinnerDelayTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, generation == token, displayedImage == nil, !loadFailed else { return }
+            showsLoadingSpinner = true
+        }
+
+        // Fast path (~3-6ms): decoded-ready retina disk thumbnail cache.
+        if let diskImage = await MediaDiskThumbnailCache.shared.image(for: id) {
+            guard token == generation, !Task.isCancelled else { return }
+            clearSpinner()
+            MediaThumbnailCache.shared.insert(diskImage, for: id)
+            image = diskImage
+            loadedIdentifier = id
+            return
+        }
+        guard token == generation, !Task.isCancelled else { return }
+
+        if id.hasPrefix("file:") {
             do {
-                let thumbnail = try await ArchiveMediaLoader.shared.image(identifier: localIdentifier, thumbnail: true)
+                let raw = try await ArchiveMediaLoader.shared.image(identifier: id, thumbnail: true)
+                let prepared = await raw.byPreparingForDisplay() ?? raw
                 guard token == generation, !Task.isCancelled else { return }
-                image = thumbnail
+                clearSpinner()
+                MediaThumbnailCache.shared.insert(prepared, for: id)
+                Task(priority: .utility) {
+                    await MediaDiskThumbnailCache.shared.store(raw, for: id)
+                }
+                image = prepared
+                loadedIdentifier = id
             } catch {
                 if token == generation, !Task.isCancelled {
-                    isVideoFallback = ArchiveAccess.paths(in: localIdentifier)
+                    clearSpinner()
+                    isVideoFallback = ArchiveAccess.paths(in: id)
                         .contains { MediaFileValidator.isVideoFile(URL(fileURLWithPath: $0)) }
                     loadFailed = true
                 }
@@ -1849,35 +2291,63 @@ struct PhotoAssetThumbnail: View {
         }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject else {
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
+            clearSpinner()
             loadFailed = true
             return
         }
         let isVideo = asset.mediaType == .video
+        let targetSize = MediaThumbnailSizing.targetSize(
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight,
+            minDisplayWidth: targetPixelSize
+        )
         let options = PHImageRequestOptions()
-        options.deliveryMode = .opportunistic
+        // Never flash degraded ~120px Photos micro-thumbnails; request crisp
+        // aspect-aware retina pixels directly on the first callback.
+        options.deliveryMode = .highQualityFormat
         options.resizeMode = .exact
         options.preferHDR = true
         options.isNetworkAccessAllowed = true
         request = PHImageManager.default().requestImage(
             for: asset,
-            targetSize: CGSize(width: targetPixelSize, height: targetPixelSize),
+            targetSize: targetSize,
             // Keep the complete image. The UIImageView applies the card's
             // aspect-fill crop once, matching the full-resolution hero image.
             contentMode: .aspectFit,
             options: options
-        ) { image, info in
+        ) { rawImage, info in
             let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
             let cancelled = info?[PHImageCancelledKey] as? Bool == true
-            Task { @MainActor in
-                guard generation == token, !cancelled else { return }
-                if let image {
-                    self.image = image
-                    self.loadFailed = false
+            Task(priority: .userInitiated) {
+                if cancelled {
+                    await MainActor.run {
+                        if generation == token { request = nil }
+                    }
+                    return
                 }
-                if !degraded {
+                if degraded { return }
+                let prepared: UIImage?
+                if let rawImage {
+                    prepared = await rawImage.byPreparingForDisplay() ?? rawImage
+                } else {
+                    prepared = nil
+                }
+                await MainActor.run {
+                    guard generation == token else { return }
                     request = nil
-                    if image == nil && self.image == nil {
+                    clearSpinner()
+                    if let prepared {
+                        MediaThumbnailCache.shared.insert(prepared, for: id)
+                        if let rawImage {
+                            Task(priority: .utility) {
+                                await MediaDiskThumbnailCache.shared.store(rawImage, for: id)
+                            }
+                        }
+                        self.image = prepared
+                        self.loadedIdentifier = id
+                        self.loadFailed = false
+                    } else if self.image == nil {
                         self.isVideoFallback = isVideo
                         self.loadFailed = true
                     }
@@ -1886,8 +2356,15 @@ struct PhotoAssetThumbnail: View {
         }
     }
 
+    private func clearSpinner() {
+        spinnerDelayTask?.cancel()
+        spinnerDelayTask = nil
+        showsLoadingSpinner = false
+    }
+
     private func cancel() {
         generation = UUID()
+        clearSpinner()
         if let request { PHImageManager.default().cancelImageRequest(request) }
         request = nil
     }
