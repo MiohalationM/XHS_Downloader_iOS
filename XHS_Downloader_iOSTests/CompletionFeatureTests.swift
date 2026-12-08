@@ -1887,6 +1887,22 @@ struct ZipBackupImportTests {
                 Issue.record("Unexpected BackupError: \(error)")
             }
         }
+
+        // Direct picker presenter must claim picked files into an owned temp URL
+        // while preserving extension and leaving unclaimable URLs unowned.
+        let inboxFile = sandbox.appendingPathComponent("export.zip")
+        try Data("PK\u{03}\u{04}test".utf8).write(to: inboxFile)
+        let claimed = await MainActor.run { BackupPickerPresenter.claimPickedFile(at: inboxFile) }
+        defer { if claimed.ownsTemporaryCopy { try? FileManager.default.removeItem(at: claimed.url) } }
+        #expect(claimed.ownsTemporaryCopy)
+        #expect(claimed.url != inboxFile)
+        #expect(claimed.url.pathExtension == "zip")
+        #expect(FileManager.default.fileExists(atPath: claimed.url.path))
+
+        let missingFile = sandbox.appendingPathComponent("missing.zip")
+        let fallback = await MainActor.run { BackupPickerPresenter.claimPickedFile(at: missingFile) }
+        #expect(!fallback.ownsTemporaryCopy)
+        #expect(fallback.url == missingFile)
     }
 
     @Test func deflateWrappedMacOSZipDecompressesAndSkipsResourceForks() async throws {

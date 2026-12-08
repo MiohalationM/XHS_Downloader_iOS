@@ -1217,22 +1217,9 @@ private struct StorageSettingsView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var coordinator: DownloadCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private enum ActiveSheet: Identifiable {
-        case export(ExportFile)
-        case importer
-
-        var id: String {
-            switch self {
-            case .export(let file): return "export-\(file.id.uuidString)"
-            case .importer: return "importer"
-            }
-        }
-    }
-
     @State private var storage = StorageUsage()
-    @State private var activeSheet: ActiveSheet?
+    @State private var exportFile: ExportFile?
     @State private var pendingExportFile: ExportFile?
-    @State private var pendingImportURL: URL?
     @State private var activeExportCleanupURL: URL?
     @State private var backupSummary: BackupImportSummary?
     @State private var isExporting = false
@@ -1384,7 +1371,10 @@ private struct StorageSettingsView: View {
 
                 Button {
                     AppFeedback.play(.navigation)
-                    activeSheet = .importer
+                    BackupPickerPresenter.shared.present { picked in
+                        guard let picked else { return }
+                        handleImportURL(picked.url, deleteTemporaryCopy: picked.ownsTemporaryCopy)
+                    }
                 } label: {
                     HStack {
                         Label(L10n.text("settings.storage.import"), systemImage: "square.and.arrow.down.on.square")
@@ -1414,27 +1404,13 @@ private struct StorageSettingsView: View {
                 presentExport(pending)
             }
         }
-        .sheet(item: $activeSheet, onDismiss: handleSheetDismissed) { sheet in
-            switch sheet {
-            case .export(let file):
-                ShareSheet(items: [file.url])
-            case .importer:
-                BackupDocumentPicker(
-                    onPick: { url in
-                        pendingImportURL = url
-                        activeSheet = nil
-                    },
-                    onCancel: {
-                        activeSheet = nil
-                    }
-                )
-                .ignoresSafeArea()
-            }
+        .sheet(item: $exportFile, onDismiss: cleanupExportFile) { file in
+            ShareSheet(items: [file.url])
         }
         .onAppear { isVisible = true }
         .onDisappear {
             isVisible = false
-            if activeSheet == nil {
+            if exportFile == nil {
                 cleanupExportFile()
                 if let pending = pendingExportFile {
                     pendingExportFile = nil
@@ -1448,15 +1424,7 @@ private struct StorageSettingsView: View {
     private func presentExport(_ file: ExportFile) {
         cleanupExportFile()
         activeExportCleanupURL = file.url.deletingLastPathComponent()
-        activeSheet = .export(file)
-    }
-
-    private func handleSheetDismissed() {
-        cleanupExportFile()
-        if let url = pendingImportURL {
-            pendingImportURL = nil
-            handleImportURL(url, deleteTemporaryCopy: true)
-        }
+        exportFile = file
     }
 
     private func cleanupExportFile() {
@@ -1578,9 +1546,11 @@ private struct StorageSettingsView: View {
                 let summary = try await coordinator.applyBackup(document)
                 backupSummary = summary
                 await refreshStorage()
+                await BackupPickerPresenter.waitUntilDismissed()
                 statusMessage = summary.localizedSplitSummary
                 AppFeedback.play(.success)
             } catch {
+                await BackupPickerPresenter.waitUntilDismissed()
                 statusMessage = error.localizedDescription
                 AppFeedback.play(.error)
             }
@@ -1895,10 +1865,7 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-struct BackupDocumentPicker: UIViewControllerRepresentable {
-    let onPick: (URL) -> Void
-    let onCancel: () -> Void
-
+enum BackupDocumentPicker {
     /// Includes `com.pkware.zip-archive`, `.archive`, `.zip`, `.json`, and `.data`
     /// because iOS File Providers frequently tag `.zip` files as `com.pkware.zip-archive`
     /// (which does NOT conform to `UTType.zip` / `public.zip-archive`) or dynamic UTTypes.
@@ -1909,48 +1876,118 @@ struct BackupDocumentPicker: UIViewControllerRepresentable {
         }
         return types
     }
+}
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick, onCancel: onCancel)
+/// Presents `UIDocumentPickerViewController` directly via UIKit instead of
+/// nesting inside a SwiftUI `.sheet`, preventing iOS from tearing down the
+/// delegate/dismissing the wrapper before `didPickDocumentsAt` fires.
+@MainActor
+final class BackupPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    struct PickedFile {
+        let url: URL
+        let ownsTemporaryCopy: Bool
     }
 
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let controller = UIDocumentPickerViewController(
-            forOpeningContentTypes: Self.supportedContentTypes,
-            asCopy: true
-        )
-        controller.allowsMultipleSelection = false
-        controller.shouldShowFileExtensions = true
-        controller.delegate = context.coordinator
-        return controller
-    }
+    static let shared = BackupPickerPresenter()
+    private var completion: ((PickedFile?) -> Void)?
+    private weak var activePicker: UIDocumentPickerViewController?
+    private var isPresenting = false
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        let onCancel: () -> Void
-        private var finished = false
-
-        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
-            self.onPick = onPick
-            self.onCancel = onCancel
+    func present(completion: @escaping (PickedFile?) -> Void) {
+        guard !isPresenting, activePicker?.presentingViewController == nil else {
+            return
         }
+        isPresenting = true
+        self.completion = completion
 
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            guard !finished else { return }
-            finished = true
-            if let url = urls.first {
-                onPick(url)
-            } else {
-                onCancel()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isPresenting = false }
+
+            // Wait briefly if a previous modal/alert is still mid-dismissal so
+            // UIKit never drops `present(_:animated:)` silently.
+            var presenter = Self.topViewController()
+            for _ in 0..<25 {
+                if let current = presenter, current.presentedViewController == nil {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(40))
+                presenter = Self.topViewController()
+            }
+            guard let presenter, presenter.presentedViewController == nil else {
+                self.finish(with: nil)
+                return
+            }
+
+            let controller = UIDocumentPickerViewController(
+                forOpeningContentTypes: BackupDocumentPicker.supportedContentTypes,
+                asCopy: true
+            )
+            controller.allowsMultipleSelection = false
+            controller.shouldShowFileExtensions = true
+            controller.delegate = self
+            controller.presentationController?.delegate = self
+            self.activePicker = controller
+            presenter.present(controller, animated: true)
+        }
+    }
+
+    static func waitUntilDismissed() async {
+        for _ in 0..<25 {
+            if shared.activePicker?.presentingViewController == nil { break }
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let window = activeScene?.windows.first(where: \.isKeyWindow) ?? activeScene?.windows.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
+    }
+
+    private func finish(with picked: PickedFile?) {
+        let callback = completion
+        completion = nil
+        callback?(picked)
+    }
+
+    /// Moves/copies the picker's temporary file immediately inside the delegate
+    /// callback into an app-owned temp URL so iOS Inbox cleanup cannot delete it
+    /// before our async import task opens it.
+    static func claimPickedFile(at sourceURL: URL) -> PickedFile {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
+        let ext = sourceURL.pathExtension
+        let name = ext.isEmpty ? "xhs-picked-\(UUID().uuidString)" : "xhs-picked-\(UUID().uuidString).\(ext)"
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try FileManager.default.moveItem(at: sourceURL, to: destination)
+            return PickedFile(url: destination, ownsTemporaryCopy: true)
+        } catch {
+            do {
+                try FileManager.default.copyItem(at: sourceURL, to: destination)
+                return PickedFile(url: destination, ownsTemporaryCopy: true)
+            } catch {
+                return PickedFile(url: sourceURL, ownsTemporaryCopy: false)
             }
         }
+    }
 
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            guard !finished else { return }
-            finished = true
-            onCancel()
-        }
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let picked = urls.first.map(Self.claimPickedFile(at:))
+        finish(with: picked)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finish(with: nil)
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        finish(with: nil)
     }
 }
