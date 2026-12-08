@@ -418,7 +418,7 @@ struct NoteReaderView: View {
                         TabView(selection: $selected) {
                             ForEach(media) { item in
                                 PhotosMediaView(identifier: item.id, initialImage: item.id == initialBridgeMediaID ? initialImage : nil,
-                                                active: selected == item.id, zoomTrigger: 0, backgroundColor: .systemBackground,
+                                                active: selected == item.id, zoomTrigger: 0, backgroundColor: .clear,
                                                 onOpen: { openImage(item.id) },
                                                 canvasIdentifier: "note-media-canvas-\(item.id)", heroGeometry: imageGeometry,
                                                 cardGeometry: heroGeometry, cardID: heroMatchByMediaID ? item.id : note.id)
@@ -504,7 +504,6 @@ struct NoteReaderView: View {
             .accessibilityIdentifier("note-reader-scroll")
             .modifier(NoteHeroFrame(geometry: heroGeometry, role: "scroll", id: activeHeroID))
             .modifier(NoteHeroFrame(geometry: imageGeometry, role: "scroll", id: selected))
-            .background(Color(uiColor: .systemBackground))
         }
         .xhsSafeAreaBar(edge: .top, spacing: 0) {
             authorBar
@@ -518,7 +517,6 @@ struct NoteReaderView: View {
                 .modifier(NoteHeroFrame(geometry: imageGeometry, role: "bottomBar", id: selected))
                 .background { readerBarScrim(edge: .bottom) }
         }
-        .background(Color(uiColor: .systemBackground))
         .onAppear {
             syncPagerState()
             preloadSurroundingMedia(for: selected)

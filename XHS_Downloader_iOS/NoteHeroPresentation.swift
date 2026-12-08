@@ -1018,7 +1018,7 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
                     darkStatusBar: !parent.card,
                     userInterfaceStyleOverride: inheritedStyle
                 )
-                controller.view.backgroundColor = .clear
+                controller.view.backgroundColor = parent.card ? .systemBackground : .black
                 controller.view.traitOverrides.imageDynamicRange = .high
                 controller.modalPresentationStyle = .custom
                 controller.transitioningDelegate = self
@@ -1295,7 +1295,7 @@ private final class NoteHeroHost<Content: View>: UIViewController {
     }
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
+        view.backgroundColor = darkStatusBar ? .black : .systemBackground
         view.accessibilityViewIsModal = true
         hosting.view.backgroundColor = .clear
         addChild(hosting)
@@ -1603,16 +1603,20 @@ final class NoteHeroScene {
             }
         }
         stage.addSubview(background)
-        stage.addSubview(page)
-        if let footerView = footerController?.view {
-            stage.addSubview(footerView)
-        }
         mediaWindow.frame = bounds
         mediaMask.backgroundColor = .white
         mediaWindow.mask = mediaMask
         mediaWindow.isHidden = !transfersImage || coverScrolledOffscreen || reduceMotion || fadeOpenWithoutSourceCard
+        // Place `mediaWindow` beneath `page` (which is transparent during the
+        // transition) so iOS 26+ Liquid Glass controls in `authorBar` sample
+        // `movingImage` live instead of suddenly lighting up at `complete(_:)`,
+        // and media overlay buttons (`⤢`, `1/N`) never pop in from behind it.
         stage.addSubview(mediaWindow)
         mediaWindow.addSubview(movingImage)
+        stage.addSubview(page)
+        if let footerView = footerController?.view {
+            stage.addSubview(footerView)
+        }
         if transfersTitle, let sourceTitle, let destinationTitle {
             sourceTitleView.attributedText = sourceLabel?.attributedText ?? NSAttributedString(string: source.title)
             sourceTitleView.font = sourceLabel?.font ?? .systemFont(ofSize: 15, weight: .semibold)
@@ -1999,7 +2003,9 @@ final class NoteHeroScene {
         let timing = UISpringTimingParameters(dampingRatio: expanded ? 0.86 : 1.0,
             initialVelocity: initialVelocity)
         let animator = UIViewPropertyAnimator(duration: expanded ? 0.44 : 0.40, timingParameters: timing)
-        let separateFade = card && !expanded
+        let separateCloseFade = card && !expanded
+        let separateOpenFade = card && expanded && opening
+        let separateFade = separateCloseFade || separateOpenFade
         let separateFooterFade = card && footerController != nil
         animator.addAnimations {
             self.setEndpoint(
@@ -2015,7 +2021,7 @@ final class NoteHeroScene {
         }
         settlement = animator
         animator.startAnimation()
-        if separateFade {
+        if separateCloseFade {
             // Body/chrome must leave before the title arrives at the small
             // card's text rectangle; they are not part of that title handoff.
             // Keep the real feed card concealed until `complete(_:)` so an empty
@@ -2026,6 +2032,18 @@ final class NoteHeroScene {
             if let footerView = footerController?.view {
                 UIView.animate(withDuration: 0.17, delay: 0.05, options: [.beginFromCurrentState, .curveEaseOut]) {
                     footerView.alpha = 1
+                }
+            }
+        } else if separateOpenFade {
+            // Reach full opacity early during expansion so Core Animation drops
+            // group-opacity isolation well before landing, keeping Liquid Glass
+            // refraction continuous across the handoff at `complete(_:)`.
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                self.page.alpha = 1
+            }
+            if let footerView = footerController?.view {
+                UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                    footerView.alpha = 0
                 }
             }
         } else if card, expanded, let footerView = footerController?.view {
@@ -2101,7 +2119,7 @@ final class NoteHeroScene {
                     self.source.setConcealed(card: nil, content: nil, header: false)
                 }
                 self.page.transform = .identity; self.page.alpha = 1; self.page.mask = nil
-                self.page.backgroundColor = !self.card && (self.opening == completed) ? .black : .clear
+                self.page.backgroundColor = (self.opening == completed) ? (self.card ? .systemBackground : .black) : .clear
                 self.container.addSubview(self.page)
                 self.transitionRoot.removeFromSuperview()
                 self.inputSurface?.removeFromSuperview()

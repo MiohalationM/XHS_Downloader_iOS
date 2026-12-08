@@ -2494,6 +2494,7 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
     private let initialImage: UIImage?
     private let backgroundColor: UIColor
     private var controlColor: UIColor { backgroundColor == .black ? .white : .label }
+    private var isFloatingViewer: Bool { heroGeometry != nil && cardGeometry == nil && backgroundColor == .clear }
     private var stillLoadTask: Task<Void, Never>?
     private var videoReady: NSKeyValueObservation?
     private var stopped = false
@@ -2919,8 +2920,8 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(playLivePhoto(_:)))
         hold.minimumPressDuration = 0.35
         scroll.addGestureRecognizer(hold)
-        let isFloatingViewer = heroGeometry != nil && backgroundColor == .clear
-        let isReaderCarousel = !isFloatingViewer && backgroundColor != .black
+        let isFloatingViewer = self.isFloatingViewer
+        let isReaderCarousel = cardGeometry != nil || (!isFloatingViewer && backgroundColor != .black)
         let hint = LiveHintPillLabel()
         hint.text = L10n.text("viewer.live.hint")
         hint.accessibilityIdentifier = "media-live-hint"
@@ -3017,7 +3018,7 @@ final class PhotosMediaController: UIViewController, UIScrollViewDelegate, PHLiv
         // Feeding it into contentInset moves the origin again and produces a
         // jump at minimum zoom. Center the canvas in a stable viewport instead.
         var center = CGPoint(x: scroll.bounds.width / 2, y: scroll.bounds.height / 2)
-        if heroGeometry != nil, backgroundColor == .clear, let window = view.window {
+        if isFloatingViewer, let window = view.window {
             // The pager may include an extra bottom safe-area region. Center
             // floating media in the actual screen rather than that region.
             center = view.convert(CGPoint(x: window.bounds.midX, y: window.bounds.midY), from: window)

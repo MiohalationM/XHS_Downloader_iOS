@@ -2340,6 +2340,43 @@ struct UXPolishAndDeepLinkTests {
         #expect(noCardScene.stage.alpha == 1)
         #expect(noCardScene.stage.transform == .identity)
         noCardScene.complete(true)
+        #expect(noCardReaderVC.view.backgroundColor == .systemBackground)
+
+        // Hero mediaWindow must sit beneath `page` (and above `background`) while `page`
+        // is transparent during transition so iOS 26+ Liquid Glass controls in `authorBar`
+        // sample `movingImage` continuously instead of flashing bright at `complete(_:)`.
+        let glassSource = NoteHeroGeometry()
+        glassSource.selectedID = "glass-note"
+        glassSource.image = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200)).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+        }
+        glassSource.register(CGRect(x: 10, y: 120, width: 180, height: 240), role: "card", id: "glass-note")
+        glassSource.register(CGRect(x: 10, y: 120, width: 180, height: 180), role: "image", id: "glass-note")
+        glassSource.register(CGRect(x: 0, y: 0, width: 402, height: 874), role: "scroll", id: "feed")
+        let glassDest = NoteHeroGeometry()
+        glassDest.selectedID = "glass-note"
+        glassDest.image = glassSource.image
+        glassDest.register(CGRect(x: 0, y: 112, width: 402, height: 402), role: "image", id: "glass-note")
+        glassDest.register(CGRect(x: 0, y: 112, width: 402, height: 402), role: "viewport", id: "glass-note")
+        glassDest.register(CGRect(x: 0, y: 0, width: 402, height: 112), role: "topBar", id: "glass-note")
+        glassDest.register(CGRect(x: 0, y: 0, width: 402, height: 874), role: "scroll", id: "glass-note")
+        let glassReaderVC = UIViewController()
+        glassReaderVC.view.backgroundColor = .systemBackground
+        let glassContext = HeroMockTransitionContext(containerView: container, fromVC: rootVC, toVC: glassReaderVC)
+        let glassScene = try #require(NoteHeroScene(
+            context: glassContext, opening: true, card: true,
+            source: glassSource, destination: glassDest, reduceMotion: false
+        ))
+        let glassMediaWindow = try #require(glassScene.movingImage.superview)
+        let bgIdx = try #require(glassScene.stage.subviews.firstIndex(of: glassScene.background))
+        let mediaIdx = try #require(glassScene.stage.subviews.firstIndex(of: glassMediaWindow))
+        let pageIdx = try #require(glassScene.stage.subviews.firstIndex(of: glassScene.page))
+        #expect(bgIdx < mediaIdx)
+        #expect(mediaIdx < pageIdx)
+        #expect(glassScene.page.backgroundColor == .clear)
+        glassScene.complete(true)
+        #expect(glassScene.page.backgroundColor == .systemBackground)
 
         // P0-1: dismantleUIViewController tears down an active modal host cleanly.
         let teardownWindow = UIWindow(windowScene: scene)
@@ -2487,5 +2524,142 @@ struct UXPolishAndDeepLinkTests {
             limit: 10
         )
         #expect(publishedOrder == ["old-cover", "file:/archive/c.jpg"])
+    }
+
+    @Test @MainActor func noteReaderViewIsTransparentOverHeroMediaWindowDuringTransition() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        window.overrideUserInterfaceStyle = .dark
+        let rootVC = UIViewController()
+        rootVC.view.backgroundColor = .systemBackground
+        window.rootViewController = rootVC
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hero-white-\(UUID().uuidString).png")
+        let whiteImage = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 400)).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 400))
+        }
+        let pngData = try #require(whiteImage.pngData())
+        try pngData.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let mediaID = "file:\(tempFile.path)"
+        let note = LibraryNote(
+            id: "hero-glass-note",
+            title: "Glass Continuity",
+            body: "Caption body",
+            author: "Author",
+            avatarURL: nil,
+            publishTime: "26-11-17",
+            topics: [],
+            sourceURL: URL(string: "https://www.xiaohongshu.com/explore/123"),
+            date: Date(),
+            media: [LibraryMedia(id: mediaID, width: 400, height: 400)]
+        )
+        let suiteName = "xhs-hero-glass-test-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let storeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hero-glass-store-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: storeURL) }
+        let coordinator = DownloadCoordinator(
+            settings: AppSettings(defaults: defaults),
+            store: DownloadTaskStore(fileURL: storeURL)
+        )
+        let source = NoteHeroGeometry()
+        source.selectedID = note.id
+        source.image = whiteImage
+        source.coverRatio = 1
+        source.register(CGRect(x: 10, y: 120, width: 180, height: 240), role: "card", id: note.id)
+        source.register(CGRect(x: 10, y: 120, width: 180, height: 180), role: "image", id: note.id)
+        source.register(CGRect(x: 0, y: 0, width: 402, height: 874), role: "scroll", id: "feed")
+
+        let destination = NoteHeroGeometry()
+        destination.selectedID = note.id
+        destination.image = whiteImage
+
+        struct ReaderHostWrapper: View {
+            let note: LibraryNote
+            let image: UIImage
+            let coordinator: DownloadCoordinator
+            let heroGeometry: NoteHeroGeometry
+            @Namespace var ns
+            var body: some View {
+                NoteReaderView(
+                    note: note,
+                    initialImage: image,
+                    coordinator: coordinator,
+                    namespace: ns,
+                    heroGeometry: heroGeometry,
+                    onClose: {},
+                    onDelete: { _ in },
+                    onCopy: { _ in },
+                    onTopic: { _ in }
+                )
+            }
+        }
+
+        let readerVC = UIHostingController(rootView: ReaderHostWrapper(
+            note: note, image: whiteImage, coordinator: coordinator, heroGeometry: destination
+        ))
+        readerVC.overrideUserInterfaceStyle = .dark
+        readerVC.view.backgroundColor = .systemBackground
+
+        let container = UIView(frame: window.bounds)
+        container.overrideUserInterfaceStyle = .dark
+        rootVC.view.addSubview(container)
+        let context = HeroMockTransitionContext(containerView: container, fromVC: rootVC, toVC: readerVC)
+        let heroScene = try #require(NoteHeroScene(
+            context: context, opening: true, card: true,
+            source: source, destination: destination, reduceMotion: false
+        ))
+        // Let SwiftUI & PhotosMediaController mount, then place at expanded endpoint
+        // BEFORE `complete(true)` while real `imageView` is still concealed (`alpha == 0`).
+        heroScene.setEndpoint(expanded: true)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        heroScene.setEndpoint(expanded: true)
+        window.layoutIfNeeded()
+
+        func sampleRGB(in image: UIImage, point: CGPoint) -> (r: Int, g: Int, b: Int) {
+            guard let cg = image.cgImage else { return (0, 0, 0) }
+            let sx = Int(round(point.x * image.scale))
+            let sy = Int(round(point.y * image.scale))
+            let px = max(0, min(cg.width - 1, sx))
+            let py = max(0, min(cg.height - 1, sy))
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let ctx = CGContext(
+                data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+            ctx?.draw(cg, in: CGRect(x: -px, y: -(cg.height - 1 - py), width: cg.width, height: cg.height))
+            return (Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+        }
+
+        let beforeImage = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        // Center of the photo area MUST show the white `movingImage` from `mediaWindow`
+        // through the transparent `NoteReaderView` (`TabView` + `ScrollView` + `PhotosMediaView`).
+        let photoCenter = CGPoint(x: heroScene.to.midX, y: heroScene.to.midY)
+        let beforePhoto = sampleRGB(in: beforeImage, point: photoCenter)
+        #expect(beforePhoto.r > 240 && beforePhoto.g > 240 && beforePhoto.b > 240,
+                "Expected movingImage to shine through transparent NoteReaderView during transition, got \(beforePhoto)")
+
+        heroScene.complete(true)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        let afterImage = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let afterPhoto = sampleRGB(in: afterImage, point: photoCenter)
+        #expect(afterPhoto.r > 240 && afterPhoto.g > 240 && afterPhoto.b > 240)
+        #expect(readerVC.view.backgroundColor == .systemBackground)
     }
 }
