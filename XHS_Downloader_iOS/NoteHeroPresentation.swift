@@ -1239,6 +1239,13 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
 }
 
 private final class NoteHeroPresentationController: UIPresentationController {
+    override init(presentedViewController: UIViewController, presenting presentingViewController: UIViewController?) {
+        super.init(presentedViewController: presentedViewController, presenting: presentingViewController)
+        // Full-screen hero presentations replace the viewport rather than floating
+        // as an elevated sheet; keep `.base` elevation so `.systemBackground` stays
+        // `#000000` in Dark Mode both during the transition and after `complete(_:)`.
+        traitOverrides.userInterfaceLevel = .base
+    }
     override var shouldRemovePresentersView: Bool { false }
     override var frameOfPresentedViewInContainerView: CGRect { containerView?.bounds ?? .zero }
     override func containerViewWillLayoutSubviews() { presentedView?.frame = frameOfPresentedViewInContainerView }
@@ -1257,6 +1264,8 @@ private final class NoteHeroHost<Content: View>: UIViewController {
         hosting = UIHostingController(rootView: rootView)
         self.darkStatusBar = darkStatusBar
         super.init(nibName: nil, bundle: nil)
+        traitOverrides.userInterfaceLevel = .base
+        hosting.traitOverrides.userInterfaceLevel = .base
         if darkStatusBar {
             modalPresentationCapturesStatusBarAppearance = true
             overrideUserInterfaceStyle = .dark
@@ -1395,6 +1404,7 @@ final class NoteHeroScene {
         transitionRoot.backgroundColor = .clear
         transitionRoot.clipsToBounds = false
         transitionRoot.overrideUserInterfaceStyle = styleOverride
+        transitionRoot.traitOverrides.userInterfaceLevel = .base
         dimmingView = UIView(frame: container.bounds)
         dimmingView.backgroundColor = .black
         dimmingView.isUserInteractionEnabled = false

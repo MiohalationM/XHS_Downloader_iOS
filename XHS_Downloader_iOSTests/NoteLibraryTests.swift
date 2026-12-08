@@ -2411,6 +2411,19 @@ struct UXPolishAndDeepLinkTests {
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(presenter.presentedViewController != nil)
+        // Verify custom modal presentation locks userInterfaceLevel to `.base`
+        // so Dark Mode `.systemBackground` stays `#000000` across transition handoff
+        // instead of jumping to elevated `#1C1C1E` at `complete(true)`.
+        let presentedHost = try #require(presenter.presentedViewController)
+        #expect(presentedHost.traitCollection.userInterfaceLevel == .base)
+        let darkTraits = UITraitCollection { traits in
+            traits.userInterfaceStyle = .dark
+            traits.userInterfaceLevel = presentedHost.traitCollection.userInterfaceLevel
+        }
+        var bgR: CGFloat = -1, bgG: CGFloat = -1, bgB: CGFloat = -1, bgA: CGFloat = -1
+        UIColor.systemBackground.resolvedColor(with: darkTraits).getRed(&bgR, green: &bgG, blue: &bgB, alpha: &bgA)
+        #expect(bgR < 0.01 && bgG < 0.01 && bgB < 0.01)
+
         NoteHeroPresentation.dismantleUIViewController(presenter, coordinator: coordinator)
         for _ in 0..<80 where presenter.presentedViewController != nil {
             try await Task.sleep(for: .milliseconds(25))
@@ -2661,5 +2674,13 @@ struct UXPolishAndDeepLinkTests {
         let afterPhoto = sampleRGB(in: afterImage, point: photoCenter)
         #expect(afterPhoto.r > 240 && afterPhoto.g > 240 && afterPhoto.b > 240)
         #expect(readerVC.view.backgroundColor == .systemBackground)
+
+        // Verify Dark Mode background above/below the photo stays identical (`#000000`)
+        // across `complete(true)` with zero `.base -> .elevated` (`#000000 -> #1C1C1E`) shift.
+        let statusBGPoint = CGPoint(x: 50, y: 20)
+        let beforeBG = sampleRGB(in: beforeImage, point: statusBGPoint)
+        let afterBG = sampleRGB(in: afterImage, point: statusBGPoint)
+        #expect(beforeBG.r == afterBG.r && beforeBG.g == afterBG.g && beforeBG.b == afterBG.b,
+                "Background shifted across complete(true): before=\(beforeBG) after=\(afterBG)")
     }
 }
