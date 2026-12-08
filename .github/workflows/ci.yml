@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - 'docs/**'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build & Unit Tests (iOS)
+    runs-on: macos-26
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Inspect toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Validate plists and string catalogs
+        run: |
+          plutil -lint XHS-Downloader-iOS-Info.plist ShareExtension-Info.plist XHS_Downloader_iOS/XHS_Downloader_iOS.entitlements ShareExtension/ShareExtension.entitlements
+          python3 -c '
+          import json, pathlib
+          for path in sorted(pathlib.Path(".").rglob("*.xcstrings")):
+              json.loads(path.read_text(encoding="utf-8"))
+              print("OK:", path)
+          '
+
+      - name: Select available iPhone simulator
+        id: sim
+        run: |
+          UDID=$(python3 -c '
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          runtimes = sorted(
+              (k for k in data["devices"] if "SimRuntime.iOS-" in k),
+              reverse=True,
+          )
+          for runtime in runtimes:
+              devices = [d for d in data["devices"][runtime] if d.get("isAvailable") and "iPhone" in d.get("name", "")]
+              if devices:
+                  preferred = next((d for d in devices if "Pro" not in d["name"] and "Max" not in d["name"]), devices[0])
+                  print(preferred["udid"])
+                  sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          echo "Selected simulator UDID: $UDID"
+
+      - name: Run unit tests
+        run: |
+          xcodebuild test \
+            -project XHS_Downloader_iOS.xcodeproj \
+            -scheme XHS_Downloader_iOS \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -parallel-testing-enabled NO \
+            -maximum-concurrent-test-simulator-destinations 1 \
+            -only-testing:XHS_Downloader_iOSTests \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Verify unsigned Release arm64 build
+        run: |
+          xcodebuild build \
+            -project XHS_Downloader_iOS.xcodeproj \
+            -scheme XHS_Downloader_iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
