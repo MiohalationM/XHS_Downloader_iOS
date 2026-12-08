@@ -477,6 +477,29 @@
         }
       }
     },
+    "backup.error.invalid_format": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected file is not a valid JSON or ZIP backup."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选文件不是有效的 JSON 或 ZIP 备份。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所選檔案不是有效的 JSON 或 ZIP 備份。"
+          }
+        }
+      }
+    },
     "backup.error.missing": {
       "extractionState": "manual",
       "localizations": {

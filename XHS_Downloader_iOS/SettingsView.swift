@@ -1217,11 +1217,23 @@ private struct StorageSettingsView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var coordinator: DownloadCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private enum ActiveSheet: Identifiable {
+        case export(ExportFile)
+        case importer
+
+        var id: String {
+            switch self {
+            case .export(let file): return "export-\(file.id.uuidString)"
+            case .importer: return "importer"
+            }
+        }
+    }
+
     @State private var storage = StorageUsage()
-    @State private var exportFile: ExportFile?
+    @State private var activeSheet: ActiveSheet?
     @State private var pendingExportFile: ExportFile?
+    @State private var pendingImportURL: URL?
     @State private var activeExportCleanupURL: URL?
-    @State private var showsBackupImporter = false
     @State private var backupSummary: BackupImportSummary?
     @State private var isExporting = false
     @State private var isImporting = false
@@ -1371,7 +1383,8 @@ private struct StorageSettingsView: View {
                 .disabled((coordinator.tasks.isEmpty && coordinator.notes.isEmpty) || isWorking)
 
                 Button {
-                    showsBackupImporter = true
+                    AppFeedback.play(.navigation)
+                    activeSheet = .importer
                 } label: {
                     HStack {
                         Label(L10n.text("settings.storage.import"), systemImage: "square.and.arrow.down.on.square")
@@ -1395,20 +1408,33 @@ private struct StorageSettingsView: View {
         }
         .settingsPage(L10n.text("settings.group.storage"))
         .task { await refreshStorage() }
-        .onChange(of: showsBackupImporter) { _, shown in if shown { AppFeedback.play(.navigation) } }
         .onChange(of: statusMessage) { _, message in
             if message == nil, let pending = pendingExportFile {
                 pendingExportFile = nil
                 presentExport(pending)
             }
         }
-        .sheet(item: $exportFile, onDismiss: cleanupExportFile) { file in
-            ShareSheet(items: [file.url])
+        .sheet(item: $activeSheet, onDismiss: handleSheetDismissed) { sheet in
+            switch sheet {
+            case .export(let file):
+                ShareSheet(items: [file.url])
+            case .importer:
+                BackupDocumentPicker(
+                    onPick: { url in
+                        pendingImportURL = url
+                        activeSheet = nil
+                    },
+                    onCancel: {
+                        activeSheet = nil
+                    }
+                )
+                .ignoresSafeArea()
+            }
         }
         .onAppear { isVisible = true }
         .onDisappear {
             isVisible = false
-            if exportFile == nil {
+            if activeSheet == nil {
                 cleanupExportFile()
                 if let pending = pendingExportFile {
                     pendingExportFile = nil
@@ -1416,16 +1442,21 @@ private struct StorageSettingsView: View {
                 }
             }
         }
-        .fileImporter(isPresented: $showsBackupImporter, allowedContentTypes: [.json, .zip, backupType]) { result in
-            handleImport(result)
-        }
         .settingsAlert($statusMessage)
     }
 
     private func presentExport(_ file: ExportFile) {
         cleanupExportFile()
         activeExportCleanupURL = file.url.deletingLastPathComponent()
-        exportFile = file
+        activeSheet = .export(file)
+    }
+
+    private func handleSheetDismissed() {
+        cleanupExportFile()
+        if let url = pendingImportURL {
+            pendingImportURL = nil
+            handleImportURL(url, deleteTemporaryCopy: true)
+        }
     }
 
     private func cleanupExportFile() {
@@ -1439,12 +1470,6 @@ private struct StorageSettingsView: View {
         let candidate = url.standardizedFileURL.path
         guard candidate.hasPrefix(tempRoot + "/") else { return }
         try? FileManager.default.removeItem(at: url)
-    }
-
-    private var backupType: UTType {
-        UTType(filenameExtension: BackupDocument.fileExtension, conformingTo: .json)
-            ?? UTType(filenameExtension: BackupDocument.fileExtension)
-            ?? .data
     }
 
     private func legend(_ title: String, _ value: Int64, _ color: Color) -> some View {
@@ -1538,29 +1563,27 @@ private struct StorageSettingsView: View {
         }
     }
 
-    private func handleImport(_ result: Result<URL, Error>) {
-        switch result {
-        case .success(let url):
-            isImporting = true
-            backupSummary = nil
-            Task {
-                defer { isImporting = false }
-                do {
-                    let document = try await BackupService.shared.importBackup(from: url)
-                    let summary = try await coordinator.applyBackup(document)
-                    backupSummary = summary
-                    await refreshStorage()
-                    AppFeedback.play(.success)
-                } catch {
-                    statusMessage = error.localizedDescription
-                    AppFeedback.play(.error)
+    private func handleImportURL(_ url: URL, deleteTemporaryCopy: Bool) {
+        isImporting = true
+        backupSummary = nil
+        Task {
+            defer {
+                isImporting = false
+                if deleteTemporaryCopy {
+                    removeTemporaryItem(url)
                 }
             }
-        case .failure(let error as CocoaError) where error.code == .userCancelled:
-            break
-        case .failure(let error):
-            statusMessage = error.localizedDescription
-            AppFeedback.play(.error)
+            do {
+                let document = try await BackupService.shared.importBackup(from: url)
+                let summary = try await coordinator.applyBackup(document)
+                backupSummary = summary
+                await refreshStorage()
+                statusMessage = summary.localizedSplitSummary
+                AppFeedback.play(.success)
+            } catch {
+                statusMessage = error.localizedDescription
+                AppFeedback.play(.error)
+            }
         }
     }
 
@@ -1870,4 +1893,64 @@ struct ShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+struct BackupDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onCancel: () -> Void
+
+    /// Includes `com.pkware.zip-archive`, `.archive`, `.zip`, `.json`, and `.data`
+    /// because iOS File Providers frequently tag `.zip` files as `com.pkware.zip-archive`
+    /// (which does NOT conform to `UTType.zip` / `public.zip-archive`) or dynamic UTTypes.
+    static var supportedContentTypes: [UTType] {
+        var types: [UTType] = [.archive, .zip, .json, .data]
+        if let pkware = UTType("com.pkware.zip-archive") {
+            types.insert(pkware, at: 0)
+        }
+        return types
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let controller = UIDocumentPickerViewController(
+            forOpeningContentTypes: Self.supportedContentTypes,
+            asCopy: true
+        )
+        controller.allowsMultipleSelection = false
+        controller.shouldShowFileExtensions = true
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        let onCancel: () -> Void
+        private var finished = false
+
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !finished else { return }
+            finished = true
+            if let url = urls.first {
+                onPick(url)
+            } else {
+                onCancel()
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !finished else { return }
+            finished = true
+            onCancel()
+        }
+    }
 }

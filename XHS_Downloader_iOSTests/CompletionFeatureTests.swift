@@ -1,5 +1,6 @@
 import Foundation
 import Compression
+import UniformTypeIdentifiers
 import Testing
 import UIKit
 import Network
@@ -1863,6 +1864,29 @@ struct ZipBackupImportTests {
 
         // P1-5: `./C:/evil.txt` drive traversal and Darwin (hostOS=19) symlink must be rejected.
         #expect(BackupService.sanitizeRelativeArchivePath("./C:/evil.txt") == nil)
+
+        // Picker UTTypes must accept com.pkware.zip-archive, public.zip-archive, public.json, and .xhsbackup.
+        let allowed = BackupDocumentPicker.supportedContentTypes
+        let pkware = try #require(UTType("com.pkware.zip-archive"))
+        let xhsbackup = try #require(UTType(filenameExtension: BackupDocument.fileExtension))
+        #expect(allowed.contains(where: { pkware.conforms(to: $0) }))
+        #expect(allowed.contains(where: { UTType.zip.conforms(to: $0) }))
+        #expect(allowed.contains(where: { UTType.json.conforms(to: $0) }))
+        #expect(allowed.contains(where: { xhsbackup.conforms(to: $0) }))
+
+        // Non-backup binary (e.g. PNG) must fail cleanly with BackupError.invalidFormat.
+        let nonBackupURL = sandbox.appendingPathComponent("random.png")
+        try imgA.write(to: nonBackupURL)
+        do {
+            _ = try await BackupService.shared.importBackup(from: nonBackupURL, restoredRoot: restoredRoot)
+            Issue.record("Expected invalidFormat error for non-backup PNG")
+        } catch let error as BackupError {
+            if case .invalidFormat = error {
+                #expect(error.errorDescription?.isEmpty == false)
+            } else {
+                Issue.record("Unexpected BackupError: \(error)")
+            }
+        }
     }
 
     @Test func deflateWrappedMacOSZipDecompressesAndSkipsResourceForks() async throws {

@@ -287,6 +287,7 @@ enum BackupError: LocalizedError {
     case emptySelection
     case zipTooLarge(String)
     case partialImport(String)
+    case invalidFormat
 
     var errorDescription: String? {
         switch self {
@@ -294,6 +295,7 @@ enum BackupError: LocalizedError {
         case .emptySelection: return L10n.text("backup.error.empty")
         case .zipTooLarge(let name): return L10n.format("backup.error.zip", name)
         case .partialImport(let reason): return L10n.format("backup.error.partial_import", reason)
+        case .invalidFormat: return L10n.text("backup.error.invalid_format")
         }
     }
 }
@@ -769,25 +771,57 @@ actor BackupService {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let targetRoot = restoredRoot ?? Self.restoredArchivesRoot
-        // Coordinate reading so cloud/third-party File Providers (iCloud Drive,
-        // OneDrive, SMB) materialize the file before we open a FileHandle.
-        let coordinatedURL: URL
-        if scoped {
+
+        // Try direct local read first (instant for UIDocumentPicker `asCopy: true`
+        // copies and local files, and avoids NSFileCoordinator hangs in LiveContainer).
+        // Fall back to NSFileCoordinator ONLY if direct open fails (e.g., an
+        // un-materialized cloud stub), copying inside the coordination block so
+        // the coordinated URL never escapes its scope.
+        var tempCopy: URL?
+        defer {
+            if let tempCopy { try? FileManager.default.removeItem(at: tempCopy) }
+        }
+        let readableURL: URL
+        if let probe = try? FileHandle(forReadingFrom: url) {
+            try? probe.close()
+            readableURL = url
+        } else {
+            let stagingCopy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("xhs-import-\(UUID().uuidString).\(url.pathExtension.isEmpty ? "tmp" : url.pathExtension)")
             var coordinatorError: NSError?
-            var resolved: URL?
-            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinatorError) { readableURL in
-                resolved = readableURL
+            var copyError: Error?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinated in
+                do {
+                    if FileManager.default.fileExists(atPath: stagingCopy.path) {
+                        try FileManager.default.removeItem(at: stagingCopy)
+                    }
+                    try FileManager.default.copyItem(at: coordinated, to: stagingCopy)
+                } catch {
+                    copyError = error
+                }
             }
             if let coordinatorError { throw coordinatorError }
-            coordinatedURL = resolved ?? url
-        } else {
-            coordinatedURL = url
+            if let copyError { throw copyError }
+            tempCopy = stagingCopy
+            readableURL = stagingCopy
         }
-        if try Self.isZipFile(coordinatedURL) {
-            return try await importZipBackup(from: coordinatedURL, restoredRoot: targetRoot)
+
+        if try Self.isZipFile(readableURL) {
+            return try await importZipBackup(from: readableURL, restoredRoot: targetRoot)
         }
-        let data = try Data(contentsOf: coordinatedURL)
-        return try decodeBackupJSON(data)
+        let data = try Data(contentsOf: readableURL)
+        do {
+            return try decodeBackupJSON(data)
+        } catch let error as BackupError {
+            throw error
+        } catch {
+            // If a ZIP has a leading preamble or unusual header, still attempt ZipReader
+            // when the file carries a `.zip` extension before reporting invalid format.
+            if readableURL.pathExtension.lowercased() == "zip" {
+                return try await importZipBackup(from: readableURL, restoredRoot: targetRoot)
+            }
+            throw BackupError.invalidFormat
+        }
     }
 
     private func decodeBackupJSON(_ data: Data) throws -> BackupDocument {
