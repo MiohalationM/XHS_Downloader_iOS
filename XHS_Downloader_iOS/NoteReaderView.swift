@@ -313,6 +313,8 @@ struct NoteReaderView: View {
     let onTopic: (String) -> Void
     let heroMatchByMediaID: Bool
     let onSelectedMediaChange: ((String) -> Void)?
+    let onDeleteNote: (() -> Void)?
+    let onFilterAuthor: ((String) -> Void)?
     @State private var media: [LibraryMedia]
     @State private var selected: String
     private let initialBridgeMediaID: String
@@ -322,6 +324,10 @@ struct NoteReaderView: View {
     @Namespace private var imageTransition
     @State private var deletion = Set<String>()
     @State private var showsDeletion = false
+    @State private var showsNewCollection = false
+    @State private var newCollectionName = ""
+    @State private var showsAuthorRemark = false
+    @State private var remarkText = ""
     @State private var busy = false
     @State private var isRefreshingMetadata = false
     @State private var errorMessage: String?
@@ -363,12 +369,16 @@ struct NoteReaderView: View {
          onTopic: @escaping (String) -> Void,
          initialSelectedID: String? = nil,
          heroMatchByMediaID: Bool = false,
-         onSelectedMediaChange: ((String) -> Void)? = nil) {
+         onSelectedMediaChange: ((String) -> Void)? = nil,
+         onDeleteNote: (() -> Void)? = nil,
+         onFilterAuthor: ((String) -> Void)? = nil) {
         self.note = note; self.initialImage = initialImage; self.coordinator = coordinator
         self.namespace = namespace; self.onDelete = onDelete; self.onCopy = onCopy; self.onTopic = onTopic
         self.heroGeometry = heroGeometry; self.onClose = onClose
         self.heroMatchByMediaID = heroMatchByMediaID
         self.onSelectedMediaChange = onSelectedMediaChange
+        self.onDeleteNote = onDeleteNote
+        self.onFilterAuthor = onFilterAuthor
         let resolvedInitial: String
         if let initialSelectedID, note.media.contains(where: { $0.id == initialSelectedID }) {
             resolvedInitial = initialSelectedID
@@ -601,6 +611,26 @@ struct NoteReaderView: View {
                 }
             )
         }
+        .alert(L10n.text("library.collection.new"), isPresented: $showsNewCollection) {
+            TextField(L10n.text("library.collection.name"), text: $newCollectionName)
+            Button(L10n.text("common.cancel"), role: .cancel) {}
+            Button(L10n.text("common.done")) {
+                if let created = coordinator.createCollection(named: newCollectionName) {
+                    coordinator.setMembership([note.id], in: created.id, included: true)
+                }
+            }
+        }
+        .alert(L10n.text("library.author.remark"), isPresented: $showsAuthorRemark) {
+            TextField(L10n.text("library.author.remark"), text: $remarkText)
+            Button(L10n.text("common.cancel"), role: .cancel) {}
+            Button(L10n.text("common.done")) {
+                if let authorKey = note.authorKey {
+                    coordinator.setRemark(remarkText, for: authorKey)
+                }
+            }
+        } message: {
+            Text(L10n.text("library.author.remark.hint"))
+        }
         .sheet(item: $share, onDismiss: {
             if let shareDirectory { try? FileManager.default.removeItem(at: shareDirectory) }
             shareDirectory = nil
@@ -680,21 +710,89 @@ struct NoteReaderView: View {
                     .accessibilityIdentifier("note-source")
                 }
                 Menu {
+                    if !media.isEmpty && !selected.isEmpty {
+                        Button { exportCurrentMedia() } label: {
+                            Label(L10n.text("library.share_current"), systemImage: "photo.on.rectangle")
+                        }
+                    }
+                    Button { export() } label: {
+                        Label(L10n.text("library.notes.share"), systemImage: "square.and.arrow.up")
+                    }
+                    Button { copyCaption() } label: {
+                        Label(L10n.text("action.copy_caption"), systemImage: "doc.on.doc")
+                    }
+                    .disabled(note.body.isEmpty)
+
+                    Divider()
+
+                    Menu {
+                        ForEach(coordinator.collections) { collection in
+                            let included = collection.noteIDs.contains(note.id)
+                            Button {
+                                coordinator.setMembership([note.id], in: collection.id, included: !included)
+                            } label: {
+                                Label(collection.name, systemImage: included ? "checkmark" : "folder")
+                            }
+                        }
+                        if !coordinator.collections.isEmpty {
+                            Divider()
+                        }
+                        Button {
+                            newCollectionName = ""
+                            showsNewCollection = true
+                        } label: {
+                            Label(L10n.text("library.collection.new"), systemImage: "plus")
+                        }
+                    } label: {
+                        Label(L10n.text("library.collection.add"), systemImage: "folder.badge.plus")
+                    }
+
+                    if let authorKey = note.authorKey {
+                        Button {
+                            remarkText = coordinator.remark(for: authorKey) ?? ""
+                            showsAuthorRemark = true
+                        } label: {
+                            Label(L10n.text("library.author.remark"), systemImage: "pencil")
+                        }
+                        if let onFilterAuthor {
+                            Button {
+                                AppFeedback.play(.navigation)
+                                onFilterAuthor(authorKey)
+                                onClose()
+                            } label: {
+                                Label(L10n.text("library.author.view_notes"), systemImage: "person.text.rectangle")
+                            }
+                        }
+                    }
+
                     if note.sourceURL != nil && !note.id.hasPrefix("asset:") {
                         Button { refreshMetadata() } label: {
                             Label(L10n.text("library.note.refresh_metadata"), systemImage: "arrow.clockwise")
                         }
                         .disabled(isRefreshingMetadata)
                     }
-                    Button { copyCaption() } label: { Label(L10n.text("action.copy_caption"), systemImage: "doc.on.doc") }
-                        .disabled(note.body.isEmpty)
-                    Button { export() } label: { Label(L10n.text("library.share"), systemImage: "square.and.arrow.up") }
-                    Button(role: .destructive) { confirmDelete([selected]) } label: {
-                        Label(L10n.text("feed.delete.current"), systemImage: "trash")
-                    }
-                    if media.count > 1 {
-                        Button(role: .destructive) { confirmDelete(Set(media.map(\.id))) } label: {
-                            Label(L10n.text("feed.delete.note"), systemImage: "trash")
+
+                    let canDeleteCurrent = !media.isEmpty && !selected.isEmpty
+                    if canDeleteCurrent || media.count > 1 || onDeleteNote != nil {
+                        Divider()
+                        if canDeleteCurrent {
+                            Button(role: .destructive) { confirmDelete([selected]) } label: {
+                                Label(L10n.text("feed.delete.current"), systemImage: "trash")
+                            }
+                        }
+                        if media.count > 1 {
+                            Button(role: .destructive) { confirmDelete(Set(media.map(\.id))) } label: {
+                                Label(L10n.text("feed.delete.note"), systemImage: "trash")
+                            }
+                        }
+                        if let onDeleteNote {
+                            Button(role: .destructive) {
+                                AppFeedback.play(.warning)
+                                onDeleteNote()
+                                onClose()
+                            } label: {
+                                Label(L10n.text("library.notes.delete"), systemImage: "trash")
+                            }
                         }
                     }
                 } label: {
@@ -708,7 +806,7 @@ struct NoteReaderView: View {
                     }
                     .frame(width: 44, height: 44).contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.xhsGlass)
                 .xhsGlass(interactive: true, in: Circle())
                 .accessibilityLabel(L10n.text("common.more")).accessibilityIdentifier("note-more")
             }
@@ -745,14 +843,14 @@ struct NoteReaderView: View {
                             .symbolEffect(.bounce, value: favorited)
                             .font(.system(size: 21)).frame(width: 48, height: 48).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.xhsGlass)
                     .accessibilityLabel(L10n.text(favorited ? "feed.bookmark.remove" : "feed.bookmark"))
                     .accessibilityIdentifier("note-like")
                     Button { export() } label: {
                         Image(systemName: "square.and.arrow.up").font(.system(size: 19))
                             .frame(width: 48, height: 48).foregroundStyle(.primary).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.xhsGlass)
                     .accessibilityLabel(L10n.text("library.notes.share")).accessibilityIdentifier("note-share")
                 }
                 .padding(.horizontal, 4)
@@ -838,6 +936,24 @@ struct NoteReaderView: View {
             case .failed(let message):
                 AppFeedback.play(.error)
                 errorMessage = message
+            }
+        }
+    }
+
+    private func exportCurrentMedia() {
+        guard !media.isEmpty, !selected.isEmpty else { return }
+        let targetID = selected
+        busy = true; AppFeedback.play(.navigation)
+        Task {
+            defer { busy = false }
+            do {
+                let files = try await MediaExporter.shared.export(identifiers: [targetID])
+                shareDirectory = files.directory; share = files
+            } catch {
+                if !isPhotosCancellation(error) {
+                    errorMessage = error.localizedDescription
+                    AppFeedback.play(.error)
+                }
             }
         }
     }

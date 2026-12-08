@@ -19,6 +19,8 @@ struct BackupDocument: Codable {
     var authorRemarks: [String: String]
     var settings: BackupSettings?
     var avatars: [BackupAvatar]
+    var hiddenMediaIDs: [String]?
+    var sortOrder: String?
 
     init(version: Int = BackupDocument.currentVersion,
          exportedAt: Date = Date(),
@@ -29,7 +31,9 @@ struct BackupDocument: Codable {
          bookmarkedNotes: [String] = [],
          authorRemarks: [String: String] = [:],
          settings: BackupSettings? = nil,
-         avatars: [BackupAvatar] = []) {
+         avatars: [BackupAvatar] = [],
+         hiddenMediaIDs: [String]? = nil,
+         sortOrder: String? = nil) {
         self.version = version
         self.exportedAt = exportedAt
         self.tasks = tasks
@@ -40,6 +44,8 @@ struct BackupDocument: Codable {
         self.authorRemarks = authorRemarks
         self.settings = settings
         self.avatars = avatars
+        self.hiddenMediaIDs = hiddenMediaIDs
+        self.sortOrder = sortOrder
     }
 
     /// Version 1 documents only had tasks. Decoding tolerates that so an older
@@ -56,6 +62,8 @@ struct BackupDocument: Codable {
         authorRemarks = try container.decodeIfPresent([String: String].self, forKey: .authorRemarks) ?? [:]
         settings = try container.decodeIfPresent(BackupSettings.self, forKey: .settings)
         avatars = try container.decodeIfPresent([BackupAvatar].self, forKey: .avatars) ?? []
+        hiddenMediaIDs = try container.decodeIfPresent([String].self, forKey: .hiddenMediaIDs)
+        sortOrder = try container.decodeIfPresent(String.self, forKey: .sortOrder)
     }
 }
 
@@ -178,6 +186,7 @@ struct BackupEntry: Codable {
         var copy = note
         copy.id = portableNoteKey(note.id)
         copy.canonicalURL = redactedURL(note.canonicalURL)
+        copy.sourceLink = note.sourceLink.map(redactedURL)
         copy.archiveTextPaths = []
         copy.reusedArchiveTextPaths = nil
         copy.archiveGrants = nil
@@ -242,10 +251,21 @@ enum BackupError: LocalizedError {
     }
 }
 
-struct BackupImportSummary: Sendable {
-    var added = 0
-    var merged = 0
-    var skipped = 0
+struct BackupImportSummary: Sendable, Equatable {
+    var notesAdded = 0
+    var notesMerged = 0
+    var notesSkipped = 0
+    var tasksAdded = 0
+    var tasksMerged = 0
+    var tasksSkipped = 0
+
+    var added: Int { notesAdded + tasksAdded }
+    var merged: Int { notesMerged + tasksMerged }
+    var skipped: Int { notesSkipped + tasksSkipped }
+
+    var localizedSplitSummary: String {
+        L10n.format("backup.import.summary_split", notesAdded, notesMerged, tasksAdded, tasksMerged)
+    }
 }
 
 struct StorageUsage: Sendable {
@@ -286,6 +306,8 @@ actor BackupService {
 
     func exportJSON(tasks: [DownloadTaskRecord], library: BackupLibraryPayload) async throws -> URL {
         let directory = try makeExportDirectory()
+        var succeeded = false
+        defer { if !succeeded { try? FileManager.default.removeItem(at: directory) } }
         var document = BackupDocument(tasks: tasks.map(BackupEntry.make(from:)))
         // Notes go through the same redaction as task records: canonical URLs
         // lose their access tokens and archived absolute paths are dropped.
@@ -298,6 +320,10 @@ actor BackupService {
         document.likedNotes = library.likedNotes.map(BackupEntry.portableNoteKey).sorted()
         document.bookmarkedNotes = library.bookmarkedNotes.map(BackupEntry.portableNoteKey).sorted()
         document.authorRemarks = library.authorRemarks
+        if !library.hiddenMediaIDs.isEmpty {
+            document.hiddenMediaIDs = library.hiddenMediaIDs.sorted()
+        }
+        document.sortOrder = library.sortOrder
         if var sanitizedSettings = library.settings {
             // Defense in depth: never write proxy credentials or device bookmarks.
             sanitizedSettings.policy.proxy = ""
@@ -308,6 +334,7 @@ actor BackupService {
         let data = try encoder.encode(document)
         let url = directory.appendingPathComponent("xhs-notes-\(Self.stamp()).json")
         try data.write(to: url, options: .atomic)
+        succeeded = true
         return url
     }
 
@@ -329,11 +356,15 @@ actor BackupService {
         var likedNotes: Set<String> = []
         var bookmarkedNotes: Set<String> = []
         var authorRemarks: [String: String] = [:]
+        var hiddenMediaIDs: Set<String> = []
+        var sortOrder: String?
         var settings: BackupSettings?
     }
 
     func exportCSV(_ tasks: [DownloadTaskRecord]) throws -> URL {
         let directory = try makeExportDirectory()
+        var succeeded = false
+        defer { if !succeeded { try? FileManager.default.removeItem(at: directory) } }
         let formatter = ISO8601DateFormatter()
         var rows = ["id,title,note_id,url,author,red_id,status,type,media,saved,failed,created_at,updated_at"]
         for task in tasks {
@@ -359,7 +390,33 @@ actor BackupService {
         var data = Data([0xEF, 0xBB, 0xBF])
         data.append(Data(rows.joined(separator: "\n").utf8))
         try data.write(to: url, options: .atomic)
+        succeeded = true
         return url
+    }
+
+    /// Exports the durable note library as UTF-8 BOM CSV so history cleanup
+    /// never prevents exporting saved notes.
+    func exportCSV(notes: [StoredNote]) -> Data {
+        let formatter = ISO8601DateFormatter()
+        var rows = ["id,title,note_id,url,author,red_id,publish_time,saved_at,media_count,body"]
+        for note in notes {
+            let fields = [
+                BackupEntry.portableNoteKey(note.id),
+                note.title,
+                note.noteID ?? "",
+                BackupEntry.redactedURL(note.canonicalURL),
+                note.metadata.userName ?? "",
+                note.metadata.redId ?? "",
+                note.metadata.publishTime ?? "",
+                formatter.string(from: note.createdAt),
+                String(note.mediaAssets.count),
+                note.body
+            ]
+            rows.append(fields.map(Self.escapeCSV).joined(separator: ","))
+        }
+        var data = Data([0xEF, 0xBB, 0xBF])
+        data.append(Data(rows.joined(separator: "\n").utf8))
+        return data
     }
 
     /// Originals, captions and a manifest in one archive. Media that only exists
@@ -387,17 +444,23 @@ actor BackupService {
 
     func exportArchive(_ notes: [StoredNote]) async throws -> ArchiveExport {
         let directory = try makeExportDirectory()
+        var succeeded = false
+        defer { if !succeeded { try? FileManager.default.removeItem(at: directory) } }
         let zipURL = directory.appendingPathComponent("xhs-notes-\(Self.stamp()).zip")
         let writer = try ZipWriter(url: zipURL)
         var manifest: [String] = ["file,note_id,source_media_id,is_video,is_live,component,bytes"]
         var used = Set<String>()
         var failures: [String] = []
-        var scratch: [URL] = []
-        defer { for url in scratch { try? FileManager.default.removeItem(at: url) } }
 
         for note in notes {
             let folder = Self.folderName(for: note)
             for asset in note.mediaAssets {
+                var assetScratch: URL?
+                defer {
+                    if let assetScratch {
+                        try? FileManager.default.removeItem(at: assetScratch)
+                    }
+                }
                 var exported: [ExportedComponent] = []
                 // Every recorded path is checked individually: a Live Photo with
                 // only its still present used to pass as complete.
@@ -422,7 +485,7 @@ actor BackupService {
                 let needsPhotos = exported.isEmpty || missingPath || ((asset.isLive ?? false) && exported.count < 2)
                 if needsPhotos, !asset.localIdentifier.hasPrefix("file:"), !asset.localIdentifier.isEmpty {
                     let scratchDirectory = directory.appendingPathComponent("scratch-\(UUID().uuidString)", isDirectory: true)
-                    scratch.append(scratchDirectory)
+                    assetScratch = scratchDirectory
                     do {
                         let originals = try await PhotoOriginalExporter.shared.export(
                             localIdentifier: asset.localIdentifier, into: scratchDirectory)
@@ -485,6 +548,7 @@ actor BackupService {
         }
         try writer.add(data: Data(manifest.joined(separator: "\n").utf8), name: "manifest.csv")
         try writer.close()
+        succeeded = true
         return ArchiveExport(url: zipURL, failures: failures)
     }
 
@@ -519,6 +583,7 @@ actor BackupService {
         usage.previews = previewCacheBytes + Self.size(of: MediaDiskThumbnailCache.defaultDirectory)
         usage.avatars = Self.size(of: Self.supportDirectory("AuthorAvatars"))
         usage.pending = Self.size(of: Self.supportDirectory("Transfers"))
+            + Self.size(of: Self.supportDirectory("BackgroundTransfers"))
         return usage
     }
 
@@ -559,11 +624,24 @@ actor BackupService {
         return author + "/" + folder
     }
 
-    private static func unique(_ base: String, in used: inout Set<String>, keepingExtensionOf url: URL) -> String {
+    private static let knownFileExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "avif", "tif", "tiff", "bmp",
+        "mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "txt", "md", "json", "csv"
+    ]
+
+    internal static func unique(_ base: String, in used: inout Set<String>, keepingExtensionOf url: URL) -> String {
         let ext = url.pathExtension
         let suffix = ext.isEmpty ? "" : "." + ext
-        let stem = base.hasSuffix(suffix) && !suffix.isEmpty ? String(base.dropLast(suffix.count)) : base
-        var candidate = base.hasSuffix(suffix) && !suffix.isEmpty ? base : stem + suffix
+        var stem = base
+        if !suffix.isEmpty {
+            let existingExt = (base as NSString).pathExtension
+            if !existingExt.isEmpty &&
+                (existingExt.caseInsensitiveCompare(ext) == .orderedSame
+                 || knownFileExtensions.contains(existingExt.lowercased())) {
+                stem = (base as NSString).deletingPathExtension
+            }
+        }
+        var candidate = stem + suffix
         var counter = 2
         while used.contains(candidate) {
             candidate = stem + "_" + String(counter) + suffix
@@ -760,12 +838,17 @@ final class ZipWriter {
         try handle.close()
     }
 
-    private static func dosTimestamp(_ date: Date) -> (UInt16, UInt16) {
+    internal static func dosTimestamp(_ date: Date) -> (UInt16, UInt16) {
         let components = Calendar(identifier: .gregorian).dateComponents(
             [.year, .month, .day, .hour, .minute, .second], from: date)
-        let year = max(1980, components.year ?? 1980) - 1980
-        let time = UInt16((components.hour ?? 0) << 11 | (components.minute ?? 0) << 5 | ((components.second ?? 0) / 2))
-        let day = UInt16(year << 9 | (components.month ?? 1) << 5 | (components.day ?? 1))
+        let year = min(2107, max(1980, components.year ?? 1980)) - 1980
+        let month = min(12, max(1, components.month ?? 1))
+        let dayOfMonth = min(31, max(1, components.day ?? 1))
+        let hour = min(23, max(0, components.hour ?? 0))
+        let minute = min(59, max(0, components.minute ?? 0))
+        let second = min(59, max(0, components.second ?? 0))
+        let time = UInt16((hour << 11) | (minute << 5) | (second / 2))
+        let day = UInt16((year << 9) | (month << 5) | dayOfMonth)
         return (time, day)
     }
 }

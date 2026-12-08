@@ -267,7 +267,10 @@ actor MediaDeletionService {
             let deletedIDs = deleted
             let deletedList = Array(deleted)
             await ArchiveMediaLoader.shared.invalidate(identifiers: deletedIDs)
-            await MainActor.run { MediaPreviewImages.shared.remove(identifiers: deletedList) }
+            await MainActor.run {
+                MediaPreviewImages.shared.remove(identifiers: deletedList)
+                MediaThumbnailCache.shared.remove(identifiers: deletedList)
+            }
         }
         if !failures.isEmpty { throw MediaDeletionFailure(deleted: deleted, failures: failures) }
     }

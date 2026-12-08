@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import AVKit
 import Photos
 import PhotosUI
 import WebKit
@@ -19,11 +20,12 @@ struct ContentView: View {
     @StateObject private var mediaLibrary = MediaLibraryModel()
     @State private var pendingLibraryNoteKey: String?
     @State private var pendingLibraryTopic: String?
+    @State private var pendingLibraryAuthorFilter: String?
     @Namespace private var taskTransition
     @State private var showsManualInput = false
     @State private var showsWebCapture = false
+    @State private var browserCaptureTask: DownloadTaskRecord?
     @State private var pendingManualImport: (String, ImportRequest.Behavior)?
-    @State private var pendingBrowserImport: (BrowserImport, ImportRequest.Behavior)?
     @State private var taskToDelete: DownloadTaskRecord?
     @State private var confirmsClearHistory = false
 
@@ -64,11 +66,23 @@ struct ContentView: View {
                 showsManualInput = false
             }
         }
-        .sheet(isPresented: $showsWebCapture, onDismiss: flushPendingBrowserImport) {
-            BrowserView(settings: settings) { importValue, behavior in
-                pendingBrowserImport = (importValue, behavior)
-                showsWebCapture = false
+        .sheet(isPresented: $showsWebCapture) {
+            BrowserView(settings: settings, keepOpenOnImport: true) { importValue, behavior in
+                switch importValue {
+                case .page(let payload): coordinator.enqueue(payload, behavior: behavior)
+                case .link(let text): coordinator.enqueue(text, behavior: behavior)
+                }
             }
+        }
+        .sheet(item: $browserCaptureTask) { task in
+            BrowserView(
+                settings: settings,
+                initialURL: task.resolvedNote?.canonicalURL ?? URL(string: task.normalizedURL),
+                onImport: { _, _ in },
+                onCaptureMetadata: { payload in
+                    coordinator.retryTaskWithBrowserPayload(payload, taskID: task.id)
+                }
+            )
         }
         .sheet(item: presentedSelectionState) { _ in
             SelectiveDownloadView(coordinator: coordinator)
@@ -94,6 +108,11 @@ struct ContentView: View {
             }
         }
         .onOpenURL { url in
+            if let direct = ImportRequest.directImport(from: url) {
+                selectedTab = 0
+                coordinator.enqueue(direct.text, behavior: direct.behavior)
+                return
+            }
             guard ImportRequest.requestID(from: url) != nil else { return }
             selectedTab = 0
             coordinator.consumeSharedInbox()
@@ -136,6 +155,9 @@ struct ContentView: View {
                         },
                         onOpenTopic: { topic in
                             openLibraryTopic(topic)
+                        },
+                        onOpenAuthor: { authorKey in
+                            openLibraryAuthor(authorKey)
                         }
                     )
                     .xhsNavigationZoom(
@@ -153,7 +175,8 @@ struct ContentView: View {
             coordinator: coordinator,
             model: mediaLibrary,
             pendingOpenNoteKey: $pendingLibraryNoteKey,
-            pendingSearchTopic: $pendingLibraryTopic
+            pendingSearchTopic: $pendingLibraryTopic,
+            pendingAuthorFilter: $pendingLibraryAuthorFilter
         )
         .tint(.coral)
     }
@@ -167,6 +190,13 @@ struct ContentView: View {
 
     private func openLibraryTopic(_ topic: String) {
         pendingLibraryTopic = topic
+        selectedTab = 1
+        coordinator.focusedTask = nil
+        AppFeedback.play(.navigation)
+    }
+
+    private func openLibraryAuthor(_ authorKey: String) {
+        pendingLibraryAuthorFilter = authorKey
         selectedTab = 1
         coordinator.focusedTask = nil
         AppFeedback.play(.navigation)
@@ -230,7 +260,7 @@ struct ContentView: View {
 
     private var presentedSelectionState: Binding<SelectiveDownloadState?> {
         Binding(
-            get: { (showsManualInput || showsWebCapture) ? nil : coordinator.selectionState },
+            get: { (showsManualInput || showsWebCapture || browserCaptureTask != nil) ? nil : coordinator.selectionState },
             set: { if $0 == nil { coordinator.selectionState = nil } }
         )
     }
@@ -239,15 +269,6 @@ struct ContentView: View {
         guard let pending = pendingManualImport else { return }
         pendingManualImport = nil
         coordinator.enqueue(pending.0, behavior: pending.1)
-    }
-
-    private func flushPendingBrowserImport() {
-        guard let pending = pendingBrowserImport else { return }
-        pendingBrowserImport = nil
-        switch pending.0 {
-        case .page(let payload): coordinator.enqueue(payload, behavior: pending.1)
-        case .link(let text): coordinator.enqueue(text, behavior: pending.1)
-        }
     }
 
     private var taskCenter: some View {
@@ -348,7 +369,14 @@ struct ContentView: View {
         // Navigate via `focusedTask` rather than a hidden `NavigationLink` so
         // `List` never flashes UIKit's default 10pt selection highlight behind
         // the 26pt rounded card while keeping `.swipeActions` intact.
-        TaskCardView(task: task, coordinator: coordinator)
+        TaskCardView(
+            task: task,
+            coordinator: coordinator,
+            onBrowserCapture: { target in
+                browserCaptureTask = target
+                AppFeedback.play(.navigation)
+            }
+        )
             .xhsCardTransitionSource(id: task.id, in: taskTransition, cornerRadius: XHSDesign.cardRadius)
             .onTapGesture {
                 coordinator.focusedTask = TaskFocus(id: task.id, animatedFromCard: true)
@@ -428,10 +456,10 @@ struct ContentView: View {
                         .foregroundStyle(.primary)
                         .frame(width: bottomControlHeight, height: bottomControlHeight)
                         .contentShape(Circle())
+                        .xhsCircularGlass()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.xhsGlass)
                 .frame(width: bottomControlHeight, height: bottomControlHeight)
-                .xhsCircularGlass()
                 .xhsFloatingControlShadow(color: .black.opacity(0.10))
                 .accessibilityLabel(L10n.text("common.more"))
                 .accessibilityIdentifier("more-actions-button")
@@ -544,6 +572,7 @@ private final class PasteControlContainerView: UIView {
         contentOverlay.backgroundColor = .clear
         contentOverlay.clipsToBounds = true
         contentOverlay.isUserInteractionEnabled = false
+        contentOverlay.accessibilityElementsHidden = true
         contentOverlay.translatesAutoresizingMaskIntoConstraints = false
         contentOverlay.addSubview(contentStack)
         addSubview(contentOverlay)
@@ -1003,16 +1032,28 @@ private struct TaskCoverThumbnail: View {
         if identifier.hasPrefix("file:") {
             loaded = try? await ArchiveMediaLoader.shared.image(identifier: identifier, thumbnail: true)
         } else {
-            // Never trigger the Photos prompt from a list cell.
+            // Never trigger the Photos prompt from a list cell, and keep
+            // PHAsset lookup off the main thread.
             let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            guard status == .authorized || status == .limited,
-                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return }
+            guard status == .authorized || status == .limited else { return }
+            loaded = await Self.loadPhotoCover(identifier: identifier)
+        }
+        guard !Task.isCancelled else { return }
+        withAnimation(XHSDesign.animation(reduceMotion, .easeOut(duration: 0.25))) { image = loaded }
+    }
+
+    private nonisolated static func loadPhotoCover(identifier: String) async -> UIImage? {
+        let fetchTask = Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard !Task.isCancelled,
+                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+                return nil
+            }
             let options = PHImageRequestOptions()
             options.deliveryMode = .highQualityFormat
             options.resizeMode = .fast
             options.isNetworkAccessAllowed = true
             let box = TaskCoverPhotoRequestBox()
-            loaded = await withTaskCancellationHandler {
+            return await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     guard box.attach(continuation) else {
                         continuation.resume(returning: nil)
@@ -1036,14 +1077,18 @@ private struct TaskCoverThumbnail: View {
                 box.cancel()
             }
         }
-        guard !Task.isCancelled else { return }
-        withAnimation(XHSDesign.animation(reduceMotion, .easeOut(duration: 0.25))) { image = loaded }
+        return await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
+        }
     }
 }
 
 private struct TaskCardView: View {
     let task: DownloadTaskRecord
     @ObservedObject var coordinator: DownloadCoordinator
+    var onBrowserCapture: ((DownloadTaskRecord) -> Void)? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
@@ -1087,25 +1132,41 @@ private struct TaskCardView: View {
             }
 
             if hasActions {
-                HStack(spacing: 8) {
-                    if task.status == .downloading || task.status == .queued {
-                        GlassPillButton(title: L10n.text("action.stop"), systemImage: "stop.fill", tint: .red) {
-                            coordinator.stop(taskID: task.id)
+                XHSGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if task.status == .downloading || task.status == .queued {
+                            GlassPillButton(title: L10n.text("action.pause"), systemImage: "pause.fill", tint: .red) {
+                                coordinator.stop(taskID: task.id)
+                            }
                         }
-                    }
-                    if [.failed, .partial, .paused, .cancelled].contains(task.status) {
-                        GlassPillButton(title: L10n.text("action.retry"), systemImage: "arrow.clockwise",
-                                        tint: .coral, prominent: task.status == .failed) {
-                            coordinator.retry(taskID: task.id)
+                        if task.status == .paused {
+                            GlassPillButton(title: L10n.text("action.resume"), systemImage: "play.fill",
+                                            tint: .coral, prominent: false) {
+                                coordinator.retry(taskID: task.id)
+                            }
                         }
-                    }
-                    if task.status == .waitingForUser {
-                        GlassPillButton(title: L10n.text("action.choose_media"), systemImage: "checklist",
-                                        tint: .orange, prominent: true) {
-                            coordinator.showSelection(taskID: task.id)
+                        if [.failed, .partial, .cancelled].contains(task.status) {
+                            GlassPillButton(title: L10n.text("action.retry"), systemImage: "arrow.clockwise",
+                                            tint: .coral, prominent: task.status == .failed) {
+                                coordinator.retry(taskID: task.id)
+                            }
                         }
+                        if [.failed, .partial].contains(task.status),
+                           onBrowserCapture != nil,
+                           (task.resolvedNote?.canonicalURL ?? URL(string: task.normalizedURL)) != nil {
+                            GlassPillButton(title: L10n.text("action.web_capture"), systemImage: "safari",
+                                            tint: .coral) {
+                                onBrowserCapture?(task)
+                            }
+                        }
+                        if task.status == .waitingForUser {
+                            GlassPillButton(title: L10n.text("action.choose_media"), systemImage: "checklist",
+                                            tint: .orange, prominent: true) {
+                                coordinator.showSelection(taskID: task.id)
+                            }
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
                 }
             }
         }
@@ -1157,7 +1218,11 @@ private struct TaskCardView: View {
             if !showsProgress, task.mediaCount > 0 {
                 Text(L10n.format("task.media_count", task.savedCount, task.mediaCount))
             }
-            Text(task.updatedAt, style: .time)
+            if Calendar.current.isDateInToday(task.updatedAt) {
+                Text(task.updatedAt, style: .time)
+            } else {
+                Text(task.updatedAt.formatted(date: .abbreviated, time: .shortened))
+            }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -1215,7 +1280,9 @@ private struct TaskDetailView: View {
     @ObservedObject var mediaLibrary: MediaLibraryModel
     var onOpenInLibrary: ((String) -> Void)? = nil
     var onOpenTopic: ((String) -> Void)? = nil
+    var onOpenAuthor: ((String) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var section = 0
     @StateObject private var presentation = MediaPresentation()
     @StateObject private var readerPresentation = MediaPresentation()
@@ -1223,7 +1290,15 @@ private struct TaskDetailView: View {
     @StateObject private var readerHeroGeometry = NoteHeroGeometry()
     @State private var openedReaderNote: LibraryNote?
     @State private var openedReaderInitialMediaID: String?
+    @State private var bridgedAsset: MediaAssetRecord?
     @State private var lastInteractedMediaID: String?
+    @State private var pendingTopicAfterDismiss: String?
+    @State private var pendingAuthorAfterDismiss: String?
+    @State private var pendingDeleteNoteAfterDismiss = false
+    @State private var confirmsReaderNoteDeletion = false
+    @State private var showsBrowserCapture = false
+    @State private var verifiedPhotoIDs: Set<String> = []
+    @State private var openReaderTask: Task<Void, Never>?
     @Namespace private var previewTransition
     @Namespace private var readerPreviewTransition
     @State private var confirmsPhotoDeletion = false
@@ -1236,8 +1311,22 @@ private struct TaskDetailView: View {
     @State private var copyResetTask: Task<Void, Never>?
     @State private var assetDimensions: [String: CGSize] = [:]
 
+    private struct ReaderRefreshKey: Equatable {
+        let libraryRevision: Int
+        let assetsRevision: Int
+    }
+
     private var task: DownloadTaskRecord? {
         coordinator.tasks.first { $0.id == taskID }
+    }
+
+    private func knownPhotoIDs() -> Set<String> {
+        var ids = verifiedPhotoIDs
+        ids.reserveCapacity(ids.count + mediaLibrary.assets.count)
+        for asset in mediaLibrary.assets {
+            ids.insert(asset.localIdentifier)
+        }
+        return ids
     }
 
     var body: some View {
@@ -1245,6 +1334,7 @@ private struct TaskDetailView: View {
             if let task {
                 ScrollView {
                     VStack(spacing: 16) {
+                        errorRecoveryBanner(task)
                         saveSummary(task)
                         GlassSegmentedScope(items: [
                             GlassChipItem(value: 0, title: L10n.text("detail.files")),
@@ -1265,14 +1355,31 @@ private struct TaskDetailView: View {
                     }
                     .padding()
                 }
+                .overlay {
+                    GeometryReader { proxy in
+                        Color.clear
+                            .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "scroll", id: "feed"))
+                            .padding(.top, proxy.safeAreaInsets.top)
+                            .padding(.bottom, proxy.safeAreaInsets.bottom)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
                 .task(id: task.mediaAssets.map(\.localIdentifier)) {
                     await loadMissingAssetDimensions(for: task.mediaAssets)
+                    await verifyFallbackPhotoIDs(for: task.mediaAssets)
                     syncDetailHeroPresence(for: task)
                 }
                 .onChange(of: section) { _, _ in
                     syncDetailHeroPresence(for: task)
                 }
-                .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "scroll", id: "feed"))
+                .onChange(of: ReaderRefreshKey(
+                    libraryRevision: coordinator.libraryRevision,
+                    assetsRevision: mediaLibrary.revision
+                )) { _, _ in
+                    guard readerPresentation.selection != nil else { return }
+                    Task { await refreshOpenedReaderNote(for: task) }
+                }
                 .background { GlassBackdrop(color: .coral, intensity: 0.7) }
                 .selectionFeedback(section)
                 .navigationTitle(task.title.isEmpty ? L10n.text("detail.title") : task.title)
@@ -1290,6 +1397,16 @@ private struct TaskDetailView: View {
                 .sheet(isPresented: $showsShare) {
                     ActivityView(items: shareItems(task))
                 }
+                .sheet(isPresented: $showsBrowserCapture) {
+                    BrowserView(
+                        settings: coordinator.settings,
+                        initialURL: browserCaptureURL(for: task),
+                        onImport: { _, _ in },
+                        onCaptureMetadata: { payload in
+                            coordinator.retryTaskWithBrowserPayload(payload, taskID: task.id)
+                        }
+                    )
+                }
                 .fullScreenCover(item: $presentation.selection) { selection in
                     MediaViewer(identifiers: selection.identifiers, initialIdentifier: selection.id,
                                 initialImage: selection.image, transition: previewTransition,
@@ -1299,6 +1416,21 @@ private struct TaskDetailView: View {
                 .background {
                     readerHeroBackground(for: task)
                 }
+                .confirmationDialog(
+                    L10n.text("library.notes.delete"),
+                    isPresented: $confirmsReaderNoteDeletion,
+                    titleVisibility: .visible
+                ) {
+                    Button(L10n.text("library.notes.delete_keep_media"), role: .destructive) {
+                        Task { await deleteCurrentNoteOrTask(task, deleteMedia: false) }
+                    }
+                    Button(L10n.text("library.notes.delete_with_media"), role: .destructive) {
+                        Task { await deleteCurrentNoteOrTask(task, deleteMedia: true) }
+                    }
+                    Button(L10n.text("common.cancel"), role: .cancel) {}
+                } message: {
+                    Text(L10n.text("library.notes.delete_message"))
+                }
                 .onChange(of: readerPresentation.errorMessage) { _, message in
                     if let message {
                         presentation.errorMessage = message
@@ -1306,6 +1438,8 @@ private struct TaskDetailView: View {
                     }
                 }
                 .onDisappear {
+                    openReaderTask?.cancel()
+                    openReaderTask = nil
                     presentation.cancel()
                     readerPresentation.cancel()
                     copyResetTask?.cancel()
@@ -1328,9 +1462,110 @@ private struct TaskDetailView: View {
                     Button(L10n.text("common.ok"), role: .cancel) {}
                 } message: { Text(presentation.errorMessage ?? "") }
             } else {
-                Text(L10n.text("error.task_missing"))
-                    .foregroundStyle(.secondary)
+                GlassEmptyState(
+                    title: L10n.text("error.task_missing"),
+                    systemImage: "doc.questionmark"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background { GlassBackdrop(color: .coral, intensity: 0.7) }
+                .task {
+                    if coordinator.focusedTask?.id == taskID {
+                        coordinator.focusedTask = nil
+                    }
+                }
             }
+        }
+    }
+
+    private func browserCaptureURL(for task: DownloadTaskRecord) -> URL? {
+        task.resolvedNote?.canonicalURL ?? URL(string: task.normalizedURL)
+    }
+
+    @ViewBuilder
+    private func errorRecoveryBanner(_ task: DownloadTaskRecord) -> some View {
+        let message = task.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let needsAttention = !message.isEmpty || [.failed, .paused, .cancelled, .partial].contains(task.status)
+        if needsAttention {
+            let accent: Color = task.status == .failed ? .red : (task.status == .partial ? .orange : .coral)
+            let displayMessage = !message.isEmpty
+                ? message
+                : (blockingReason(task) ?? L10n.text(task.status.localizationKey))
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: task.status.symbol)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.top, 2)
+                    Text(displayMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+
+                XHSGlassContainer(spacing: 8) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            recoveryActionButtons(for: task)
+                            Spacer(minLength: 0)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            recoveryActionButtons(for: task)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .xhsBannerCardSurface(accent: accent)
+            .accessibilityIdentifier("task-error-banner")
+        }
+    }
+
+    @ViewBuilder
+    private func recoveryActionButtons(for task: DownloadTaskRecord) -> some View {
+        if hasFailedResources(task) {
+            GlassPillButton(
+                title: L10n.text("detail.retry_failed"),
+                systemImage: "arrow.clockwise",
+                tint: .coral,
+                prominent: true
+            ) {
+                coordinator.retryFailedResources(taskID: task.id)
+            }
+            .accessibilityIdentifier("detail-retry-failed")
+        } else if task.status == .paused {
+            GlassPillButton(
+                title: L10n.text("action.resume"),
+                systemImage: "play.fill",
+                tint: .coral,
+                prominent: true
+            ) {
+                coordinator.retry(taskID: task.id)
+            }
+            .accessibilityIdentifier("detail-resume-task")
+        } else if [.failed, .partial, .cancelled].contains(task.status) {
+            GlassPillButton(
+                title: L10n.text("action.retry"),
+                systemImage: "arrow.clockwise",
+                tint: .coral,
+                prominent: true
+            ) {
+                coordinator.retry(taskID: task.id)
+            }
+            .accessibilityIdentifier("detail-retry-task")
+        }
+
+        if browserCaptureURL(for: task) != nil {
+            GlassPillButton(
+                title: L10n.text("detail.open_browser_capture"),
+                systemImage: "safari",
+                tint: .coral
+            ) {
+                showsBrowserCapture = true
+                AppFeedback.play(.navigation)
+            }
+            .accessibilityIdentifier("detail-open-browser-capture")
         }
     }
 
@@ -1341,10 +1576,12 @@ private struct TaskDetailView: View {
             if readerPresentation.loadingSourceKey != nil {
                 ProgressView()
                     .controlSize(.small)
+            } else if dynamicTypeSize.isAccessibilitySize {
+                Image(systemName: "book.pages")
             } else {
-                Label(L10n.text("detail.read"), systemImage: "book.pages")
-                    .labelStyle(.titleAndIcon)
+                Text(L10n.text("detail.read"))
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
             }
         }
         .accessibilityLabel(L10n.text("detail.open_in_library"))
@@ -1358,6 +1595,14 @@ private struct TaskDetailView: View {
                     onOpenInLibrary(noteKey)
                 } label: {
                     Label(L10n.text("detail.reveal_in_library"), systemImage: "photo.on.rectangle.angled")
+                }
+            }
+            if browserCaptureURL(for: task) != nil {
+                Button {
+                    showsBrowserCapture = true
+                    AppFeedback.play(.navigation)
+                } label: {
+                    Label(L10n.text("detail.open_browser_capture"), systemImage: "safari")
                 }
             }
             if let url = URL(string: task.normalizedURL) {
@@ -1405,22 +1650,49 @@ private struct TaskDetailView: View {
             }
             .disabled(shareItems(task).isEmpty)
         } label: {
-            Image(systemName: "ellipsis.circle")
+            if #available(iOS 26.0, *) {
+                Image(systemName: "ellipsis")
+            } else {
+                Image(systemName: "ellipsis.circle")
+            }
         }
+        .accessibilityLabel(L10n.text("common.more"))
     }
 
     private func readerHeroBackground(for task: DownloadTaskRecord) -> some View {
-        let liveReaderNote = resolvedLibraryNote(for: task) ?? openedReaderNote
+        let activeNote = openedReaderNote
+        let footerAsset = bridgedAsset
         return NoteHeroPresentation(
             item: $readerPresentation.selection,
             card: true,
             source: detailHeroGeometry,
             destination: readerHeroGeometry,
             preview: { $0.id.hasPrefix("text:") ? nil : $0.image },
-            contentRevision: AnyHashable(liveReaderNote),
-            onDismiss: { syncDetailHeroPresence(for: task) }
+            cardFooter: footerAsset.map { asset in
+                {
+                    AnyView(
+                        MediaAssetMetadataFooter(asset: asset)
+                            .background(Color.cardBackground)
+                    )
+                }
+            },
+            contentRevision: AnyHashable(activeNote),
+            onDismiss: {
+                syncDetailHeroPresence(for: task)
+                if let topic = pendingTopicAfterDismiss {
+                    pendingTopicAfterDismiss = nil
+                    onOpenTopic?(topic)
+                } else if let authorKey = pendingAuthorAfterDismiss {
+                    pendingAuthorAfterDismiss = nil
+                    onOpenAuthor?(authorKey)
+                } else if pendingDeleteNoteAfterDismiss {
+                    pendingDeleteNoteAfterDismiss = false
+                    confirmsReaderNoteDeletion = true
+                    AppFeedback.play(.warning)
+                }
+            }
         ) { selected, close in
-            if let note = liveReaderNote {
+            if let note = activeNote {
                 NoteReaderView(
                     note: note,
                     initialImage: selected.image,
@@ -1433,12 +1705,20 @@ private struct TaskDetailView: View {
                     },
                     onCopy: coordinator.copyToClipboard,
                     onTopic: { topic in
-                        onOpenTopic?(topic)
+                        pendingTopicAfterDismiss = topic
                     },
                     initialSelectedID: openedReaderInitialMediaID,
                     heroMatchByMediaID: true,
                     onSelectedMediaChange: { newMediaID in
                         handleReaderMediaChange(newMediaID, task: task)
+                    },
+                    onDeleteNote: {
+                        pendingDeleteNoteAfterDismiss = true
+                        close()
+                    },
+                    onFilterAuthor: { authorKey in
+                        pendingAuthorAfterDismiss = authorKey
+                        close()
                     }
                 )
             }
@@ -1517,10 +1797,47 @@ private struct TaskDetailView: View {
         assetDimensions = updated
     }
 
-    private func mediaTile(_ asset: MediaAssetRecord) -> some View {
-        let mediaID = mediaIdentifier(for: asset)
-        let allIDs = task?.mediaAssets.map(mediaIdentifier(for:)) ?? [mediaID]
-        return Button {
+    private func verifyFallbackPhotoIDs(for assets: [MediaAssetRecord]) async {
+        let existingLibraryIDs = Set(mediaLibrary.assets.map(\.localIdentifier))
+        let candidates = assets.compactMap { asset -> String? in
+            let id = asset.localIdentifier
+            guard !id.isEmpty, !id.hasPrefix("file:"), !asset.archivePaths.isEmpty,
+                  !existingLibraryIDs.contains(id), !verifiedPhotoIDs.contains(id) else {
+                return nil
+            }
+            return id
+        }
+        guard !candidates.isEmpty else { return }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        let uniqueCandidates = Array(Set(candidates))
+        let checkTask = Task.detached(priority: .utility) { () -> Set<String> in
+            var present = Set<String>()
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: uniqueCandidates, options: nil)
+            fetched.enumerateObjects { photoAsset, _, stop in
+                if Task.isCancelled {
+                    stop.pointee = true
+                    return
+                }
+                present.insert(photoAsset.localIdentifier)
+            }
+            return present
+        }
+        let present = await withTaskCancellationHandler {
+            await checkTask.value
+        } onCancel: {
+            checkTask.cancel()
+        }
+        guard !Task.isCancelled, !present.isEmpty else { return }
+        verifiedPhotoIDs.formUnion(present)
+    }
+
+    private func mediaTile(_ asset: MediaAssetRecord, mediaID: String, allIDs: [String]) -> some View {
+        Button {
+            openReaderTask?.cancel()
+            openReaderTask = nil
+            readerPresentation.cancel()
+            readerPresentation.selection = nil
             lastInteractedMediaID = mediaID
             presentation.open(
                 mediaID,
@@ -1554,6 +1871,7 @@ private struct TaskDetailView: View {
                     }
                 }
                 MediaAssetMetadataFooter(asset: asset)
+                    .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "footer", id: mediaID))
             }
             .background(Color.cardBackground)
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -1578,11 +1896,16 @@ private struct TaskDetailView: View {
                 systemImage: task.informationOnly == true ? "text.alignleft" : "photo.on.rectangle.angled"
             )
         } else {
+            let photoIDs = knownPhotoIDs()
+            let resolvedPairs = task.mediaAssets.map { ($0.id, mediaIdentifier(for: $0, knownPhotoIDs: photoIDs)) }
+            let mediaIDMap = Dictionary(resolvedPairs, uniquingKeysWith: { first, _ in first })
+            let allIDs = resolvedPairs.map(\.1)
             HStack(alignment: .top, spacing: 10) {
                 ForEach(Array(masonryColumns(for: task.mediaAssets).enumerated()), id: \.offset) { _, column in
                     LazyVStack(spacing: 10) {
                         ForEach(column) { asset in
-                            mediaTile(asset)
+                            let mediaID = mediaIDMap[asset.id] ?? asset.localIdentifier
+                            mediaTile(asset, mediaID: mediaID, allIDs: allIDs)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .top)
@@ -1605,7 +1928,12 @@ private struct TaskDetailView: View {
                 titleVisibility: .visible
             ) {
                 Button(L10n.text("task.delete.photos"), role: .destructive) {
-                    Task { await coordinator.deleteTask(taskID: task.id, deletePhotos: true) }
+                    Task {
+                        await coordinator.deleteTask(taskID: task.id, deletePhotos: true)
+                        if coordinator.focusedTask?.id == task.id {
+                            coordinator.focusedTask = nil
+                        }
+                    }
                 }
                 Button(L10n.text("common.cancel"), role: .cancel) {}
             }
@@ -1771,11 +2099,11 @@ private struct TaskDetailView: View {
                 return L10n.text("detail.blocked.directory")
             }
             let message = task.errorMessage ?? ""
-            if !message.isEmpty, message == L10n.text("error.photos_permission") {
+            if !message.isEmpty, message == L10n.text("error.photo_permission") {
                 return L10n.text("detail.blocked.permission")
             }
             if !message.isEmpty,
-               (message == L10n.text("error.archive_directory_missing") || message == L10n.text("error.archive_directory_unavailable")) {
+               (message == L10n.text("archive.error.nodirectory") || message == L10n.text("archive.error.unavailable")) {
                 return L10n.text("detail.blocked.directory")
             }
             return nil
@@ -2017,17 +2345,12 @@ private struct TaskDetailView: View {
         return nil
     }
 
-    private func mediaIdentifier(for asset: MediaAssetRecord) -> String {
+    private func mediaIdentifier(for asset: MediaAssetRecord, knownPhotoIDs: Set<String>) -> String {
         if !asset.localIdentifier.isEmpty {
             if asset.localIdentifier.hasPrefix("file:") || asset.archivePaths.isEmpty {
                 return asset.localIdentifier
             }
-            if mediaLibrary.assets.contains(where: { $0.localIdentifier == asset.localIdentifier }) {
-                return asset.localIdentifier
-            }
-            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            if (status == .authorized || status == .limited),
-               PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject != nil {
+            if knownPhotoIDs.contains(asset.localIdentifier) {
                 return asset.localIdentifier
             }
         }
@@ -2038,36 +2361,64 @@ private struct TaskDetailView: View {
     }
 
     private func canOpenNoteReader(for task: DownloadTaskRecord) -> Bool {
-        if matchingLibraryNoteKey(for: task) != nil { return true }
+        if !task.mediaAssets.isEmpty { return true }
         let hasText = !task.noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !(task.resolvedNote?.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return !task.mediaAssets.isEmpty || hasText
+        if hasText { return true }
+        return matchingLibraryNoteKey(for: task) != nil
     }
 
-    private func resolvedLibraryMedia(for identifiers: [String]) -> [LibraryMedia] {
+    private struct ResolvedPhotoDescriptor: Sendable {
+        let id: String
+        let width: Int
+        let height: Int
+        let isVideo: Bool
+        let isLive: Bool
+        let duration: TimeInterval
+        let date: Date
+    }
+
+    private nonisolated static func fetchMissingLibraryMedia(ids: [String]) async -> [ResolvedPhotoDescriptor] {
+        guard !ids.isEmpty else { return [] }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return [] }
+        let fetchTask = Task.detached(priority: .userInitiated) { () -> [ResolvedPhotoDescriptor] in
+            var results: [ResolvedPhotoDescriptor] = []
+            PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, stop in
+                if Task.isCancelled {
+                    stop.pointee = true
+                    return
+                }
+                results.append(ResolvedPhotoDescriptor(
+                    id: asset.localIdentifier,
+                    width: asset.pixelWidth,
+                    height: asset.pixelHeight,
+                    isVideo: asset.mediaType == .video,
+                    isLive: asset.mediaSubtypes.contains(.photoLive),
+                    duration: asset.duration,
+                    date: asset.creationDate ?? .distantPast
+                ))
+            }
+            return results
+        }
+        return await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
+        }
+    }
+
+    private func buildLibraryNote(for task: DownloadTaskRecord, extraMedia: [LibraryMedia] = []) -> LibraryNote? {
         var lookup: [String: LibraryMedia] = [:]
         for asset in mediaLibrary.assets {
             lookup[asset.localIdentifier] = LibraryMedia(asset: asset)
         }
-        let missingPhotoIDs = identifiers.filter {
-            !$0.isEmpty && !$0.hasPrefix("file:") && lookup[$0] == nil
+        for item in extraMedia {
+            lookup[item.id] = item
         }
-        if !missingPhotoIDs.isEmpty {
-            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            if status == .authorized || status == .limited {
-                PHAsset.fetchAssets(withLocalIdentifiers: missingPhotoIDs, options: nil)
-                    .enumerateObjects { asset, _, _ in
-                        lookup[asset.localIdentifier] = LibraryMedia(asset: asset)
-                    }
-            }
-        }
-        return Array(lookup.values)
-    }
-
-    private func resolvedLibraryNote(for task: DownloadTaskRecord) -> LibraryNote? {
+        let media = Array(lookup.values)
         if let key = matchingLibraryNoteKey(for: task),
            let stored = coordinator.note(forKey: key) {
-            let media = resolvedLibraryMedia(for: stored.mediaAssets.map(\.localIdentifier))
             if let note = NoteLibrary.notes(
                 stored: [stored],
                 media: media,
@@ -2076,20 +2427,71 @@ private struct TaskDetailView: View {
                 return note
             }
         }
-        let media = resolvedLibraryMedia(for: task.mediaAssets.map(\.localIdentifier))
         return NoteLibrary.notes(tasks: [task], media: media).first { $0.id == task.id.uuidString }
+    }
+
+    private func missingReaderPhotoIDs(for task: DownloadTaskRecord) -> [String] {
+        let existing = Set(mediaLibrary.assets.map(\.localIdentifier))
+        let candidateIDs: [String]
+        if let key = matchingLibraryNoteKey(for: task), let stored = coordinator.note(forKey: key) {
+            candidateIDs = stored.mediaAssets.map(\.localIdentifier)
+        } else {
+            candidateIDs = task.mediaAssets.map(\.localIdentifier)
+        }
+        return Array(Set(candidateIDs.filter { !$0.isEmpty && !$0.hasPrefix("file:") && !existing.contains($0) }))
+    }
+
+    private func resolveLibraryNoteAsync(for task: DownloadTaskRecord) async -> LibraryNote? {
+        let missing = missingReaderPhotoIDs(for: task)
+        if missing.isEmpty {
+            return buildLibraryNote(for: task)
+        }
+        let fetched = await Self.fetchMissingLibraryMedia(ids: missing)
+        guard !Task.isCancelled else { return nil }
+        let extra = fetched.map {
+            LibraryMedia(id: $0.id, width: $0.width, height: $0.height,
+                         isVideo: $0.isVideo, isLive: $0.isLive, duration: $0.duration, date: $0.date)
+        }
+        return buildLibraryNote(for: task, extraMedia: extra)
+    }
+
+    private func refreshOpenedReaderNote(for task: DownloadTaskRecord) async {
+        guard readerPresentation.selection != nil,
+              let refreshed = await resolveLibraryNoteAsync(for: task),
+              !Task.isCancelled else { return }
+        openedReaderNote = refreshed
     }
 
     private func syncDetailHeroPresence(for task: DownloadTaskRecord) {
         if section == 0 {
-            detailHeroGeometry.pruneCards(keeping: Set(task.mediaAssets.map(mediaIdentifier(for:))))
+            let photoIDs = knownPhotoIDs()
+            detailHeroGeometry.pruneCards(keeping: Set(task.mediaAssets.map { mediaIdentifier(for: $0, knownPhotoIDs: photoIDs) }))
         } else {
             detailHeroGeometry.pruneCards(keeping: [])
         }
     }
 
     private func openNoteReader(for task: DownloadTaskRecord) {
-        guard let note = resolvedLibraryNote(for: task) else { return }
+        openReaderTask?.cancel()
+        openReaderTask = nil
+        presentation.cancel()
+        presentation.selection = nil
+
+        let missing = missingReaderPhotoIDs(for: task)
+        if missing.isEmpty {
+            guard let note = buildLibraryNote(for: task) else { return }
+            presentNoteReader(note, for: task)
+        } else {
+            openReaderTask = Task {
+                guard let note = await resolveLibraryNoteAsync(for: task), !Task.isCancelled else { return }
+                openReaderTask = nil
+                presentNoteReader(note, for: task)
+            }
+        }
+    }
+
+    private func presentNoteReader(_ note: LibraryNote, for task: DownloadTaskRecord) {
+        let photoIDs = knownPhotoIDs()
         syncDetailHeroPresence(for: task)
         let orderedIDs = note.identifiers
         let visibleIDs = section == 0 ? detailHeroGeometry.visibleMediaIDs(from: orderedIDs) : []
@@ -2104,6 +2506,7 @@ private struct TaskDetailView: View {
         detailHeroGeometry.title = note.title
 
         guard let bridgeID = bridge.mediaID else {
+            bridgedAsset = nil
             detailHeroGeometry.selectedID = note.id
             detailHeroGeometry.coverRatio = note.coverRatio
             readerHeroGeometry.selectedID = note.id
@@ -2116,9 +2519,11 @@ private struct TaskDetailView: View {
             detailHeroGeometry.pruneCards(keeping: [])
         }
         detailHeroGeometry.selectedID = bridgeID
-        if let matchedAsset = task.mediaAssets.first(where: { mediaIdentifier(for: $0) == bridgeID }) {
+        if let matchedAsset = task.mediaAssets.first(where: { mediaIdentifier(for: $0, knownPhotoIDs: photoIDs) == bridgeID }) {
+            bridgedAsset = matchedAsset
             detailHeroGeometry.coverRatio = thumbnailAspectRatio(for: matchedAsset)
         } else {
+            bridgedAsset = nil
             detailHeroGeometry.coverRatio = note.coverRatio
         }
         readerHeroGeometry.selectedID = bridgeID
@@ -2135,11 +2540,15 @@ private struct TaskDetailView: View {
 
     private func handleReaderMediaChange(_ newMediaID: String, task: DownloadTaskRecord) {
         guard !newMediaID.isEmpty else { return }
+        let photoIDs = knownPhotoIDs()
         lastInteractedMediaID = newMediaID
         detailHeroGeometry.selectedID = newMediaID
         readerHeroGeometry.selectedID = newMediaID
-        if let matchedAsset = task.mediaAssets.first(where: { mediaIdentifier(for: $0) == newMediaID }) {
+        if let matchedAsset = task.mediaAssets.first(where: { mediaIdentifier(for: $0, knownPhotoIDs: photoIDs) == newMediaID }) {
+            bridgedAsset = matchedAsset
             detailHeroGeometry.coverRatio = thumbnailAspectRatio(for: matchedAsset)
+        } else {
+            bridgedAsset = nil
         }
         let updatedImage = MediaPreviewImages.shared.image(for: newMediaID)
             ?? MediaThumbnailCache.shared.image(for: newMediaID)
@@ -2157,6 +2566,18 @@ private struct TaskDetailView: View {
         }
         await mediaLibrary.load(legacyIdentifiers: coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier))
     }
+
+    private func deleteCurrentNoteOrTask(_ task: DownloadTaskRecord, deleteMedia: Bool) async {
+        if let noteKey = matchingLibraryNoteKey(for: task) {
+            await coordinator.deleteNote(noteKey, deletePhotos: deleteMedia)
+        } else {
+            await coordinator.deleteTask(taskID: task.id, deletePhotos: deleteMedia)
+        }
+        await mediaLibrary.load(legacyIdentifiers: coordinator.notes.flatMap(\.mediaAssets).map(\.localIdentifier))
+        if coordinator.focusedTask?.id == task.id {
+            coordinator.focusedTask = nil
+        }
+    }
 }
 
 struct PhotoAssetThumbnail: View {
@@ -2171,7 +2592,6 @@ struct PhotoAssetThumbnail: View {
 
     @State private var image: UIImage?
     @State private var loadedIdentifier: String?
-    @State private var request: PHImageRequestID?
     @State private var generation = UUID()
     @State private var showsLoadingSpinner = false
     @State private var spinnerDelayTask: Task<Void, Never>?
@@ -2256,104 +2676,35 @@ struct PhotoAssetThumbnail: View {
             showsLoadingSpinner = true
         }
 
-        // Fast path (~3-6ms): decoded-ready retina disk thumbnail cache.
-        if let diskImage = await MediaDiskThumbnailCache.shared.image(for: id) {
-            guard token == generation, !Task.isCancelled else { return }
-            clearSpinner()
-            MediaThumbnailCache.shared.insert(diskImage, for: id)
-            image = diskImage
-            loadedIdentifier = id
-            return
-        }
-        guard token == generation, !Task.isCancelled else { return }
-
-        if id.hasPrefix("file:") {
-            do {
-                let raw = try await ArchiveMediaLoader.shared.image(identifier: id, thumbnail: true)
-                let prepared = await raw.byPreparingForDisplay() ?? raw
-                guard token == generation, !Task.isCancelled else { return }
-                clearSpinner()
-                MediaThumbnailCache.shared.insert(prepared, for: id)
-                Task(priority: .utility) {
-                    await MediaDiskThumbnailCache.shared.store(raw, for: id)
-                }
-                image = prepared
-                loadedIdentifier = id
-            } catch {
-                if token == generation, !Task.isCancelled {
-                    clearSpinner()
-                    isVideoFallback = ArchiveAccess.paths(in: id)
-                        .contains { MediaFileValidator.isVideoFile(URL(fileURLWithPath: $0)) }
-                    loadFailed = true
-                }
-            }
-            return
-        }
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard status == .authorized || status == .limited,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
-            clearSpinner()
-            loadFailed = true
-            return
-        }
-        let isVideo = asset.mediaType == .video
-        let targetSize = MediaThumbnailSizing.targetSize(
-            pixelWidth: asset.pixelWidth,
-            pixelHeight: asset.pixelHeight,
-            minDisplayWidth: targetPixelSize
+        let loaded = await MediaThumbnailCache.shared.loadThumbnail(
+            for: id,
+            targetWidth: targetPixelSize,
+            isNetworkAccessAllowed: true
         )
-        let options = PHImageRequestOptions()
-        // Never flash degraded ~120px Photos micro-thumbnails; request crisp
-        // aspect-aware retina pixels directly on the first callback.
-        options.deliveryMode = .highQualityFormat
-        options.resizeMode = .exact
-        options.preferHDR = true
-        options.isNetworkAccessAllowed = true
-        request = PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: targetSize,
-            // Keep the complete image. The UIImageView applies the card's
-            // aspect-fill crop once, matching the full-resolution hero image.
-            contentMode: .aspectFit,
-            options: options
-        ) { rawImage, info in
-            let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
-            let cancelled = info?[PHImageCancelledKey] as? Bool == true
-            Task(priority: .userInitiated) {
-                if cancelled {
-                    await MainActor.run {
-                        if generation == token { request = nil }
-                    }
-                    return
-                }
-                if degraded { return }
-                let prepared: UIImage?
-                if let rawImage {
-                    prepared = await rawImage.byPreparingForDisplay() ?? rawImage
-                } else {
-                    prepared = nil
-                }
-                await MainActor.run {
-                    guard generation == token else { return }
-                    request = nil
-                    clearSpinner()
-                    if let prepared {
-                        MediaThumbnailCache.shared.insert(prepared, for: id)
-                        if let rawImage {
-                            Task(priority: .utility) {
-                                await MediaDiskThumbnailCache.shared.store(rawImage, for: id)
-                            }
-                        }
-                        self.image = prepared
-                        self.loadedIdentifier = id
-                        self.loadFailed = false
-                    } else if self.image == nil {
-                        self.isVideoFallback = isVideo
-                        self.loadFailed = true
-                    }
-                }
+        guard token == generation, !Task.isCancelled else { return }
+        clearSpinner()
+        if let loaded {
+            image = loaded
+            loadedIdentifier = id
+            loadFailed = false
+        } else {
+            if id.hasPrefix("file:") {
+                isVideoFallback = ArchiveAccess.paths(in: id)
+                    .contains { MediaFileValidator.isVideoFile(URL(fileURLWithPath: $0)) }
+            } else {
+                isVideoFallback = await Self.isVideoPhotoAsset(identifier: id)
             }
+            guard token == generation, !Task.isCancelled else { return }
+            loadFailed = true
         }
+    }
+
+    private nonisolated static func isVideoPhotoAsset(identifier: String) async -> Bool {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return false }
+        return await Task.detached(priority: .utility) {
+            PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject?.mediaType == .video
+        }.value
     }
 
     private func clearSpinner() {
@@ -2365,8 +2716,6 @@ struct PhotoAssetThumbnail: View {
     private func cancel() {
         generation = UUID()
         clearSpinner()
-        if let request { PHImageManager.default().cancelImageRequest(request) }
-        request = nil
     }
 }
 
@@ -2393,7 +2742,7 @@ private struct MediaAssetMetadataFooter: View {
         .lineLimit(1)
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
-        .task(id: asset.localIdentifier) { loadFallbackMetadata() }
+        .task(id: asset.localIdentifier) { await loadFallbackMetadata() }
     }
 
     private var resolutionText: String {
@@ -2406,38 +2755,62 @@ private struct MediaAssetMetadataFooter: View {
         return ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file)
     }
 
-    private func loadFallbackMetadata() {
+    private func loadFallbackMetadata() async {
         fallbackPixelWidth = nil
         fallbackPixelHeight = nil
         fallbackByteCount = nil
-        guard !asset.localIdentifier.hasPrefix("file:") else { return }
+        let hasDimensions = (asset.pixelWidth ?? 0) > 0 && (asset.pixelHeight ?? 0) > 0
+        let hasByteCount = (asset.byteCount ?? 0) > 0
+        if hasDimensions && hasByteCount { return }
+
+        let identifier = asset.localIdentifier
+        guard !identifier.isEmpty, !identifier.hasPrefix("file:") else { return }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard status == .authorized || status == .limited,
-              let photoAsset = PHAsset.fetchAssets(
-                  withLocalIdentifiers: [asset.localIdentifier],
-                  options: nil
-              ).firstObject else { return }
+        guard status == .authorized || status == .limited else { return }
 
-        if asset.pixelWidth == nil || asset.pixelHeight == nil {
-            fallbackPixelWidth = photoAsset.pixelWidth
-            fallbackPixelHeight = photoAsset.pixelHeight
+        let isVideo = asset.isVideo
+        let needsDimensions = !hasDimensions
+        let needsByteCount = !hasByteCount
+        let fetchTask = Task.detached(priority: .utility) { () -> (Int?, Int?, Int64?) in
+            guard !Task.isCancelled,
+                  let photoAsset = PHAsset.fetchAssets(
+                      withLocalIdentifiers: [identifier],
+                      options: nil
+                  ).firstObject else {
+                return (nil, nil, nil)
+            }
+            let width = needsDimensions && photoAsset.pixelWidth > 0 ? photoAsset.pixelWidth : nil
+            let height = needsDimensions && photoAsset.pixelHeight > 0 ? photoAsset.pixelHeight : nil
+            var byteSize: Int64?
+            if needsByteCount, !Task.isCancelled {
+                let resources = PHAssetResource.assetResources(for: photoAsset)
+                let preferredType: PHAssetResourceType = isVideo ? .video : .photo
+                if let resource = resources.first(where: { $0.type == preferredType }) ?? resources.first {
+                    if let size = resource.value(forKey: "fileSize") as? Int64, size > 0 {
+                        byteSize = size
+                    } else if let size = resource.value(forKey: "fileSize") as? NSNumber, size.int64Value > 0 {
+                        byteSize = size.int64Value
+                    }
+                }
+            }
+            return (width, height, byteSize)
         }
-
-        guard asset.byteCount == nil else { return }
-        let resources = PHAssetResource.assetResources(for: photoAsset)
-        let preferredType: PHAssetResourceType = asset.isVideo ? .video : .photo
-        guard let resource = resources.first(where: { $0.type == preferredType }) ?? resources.first else { return }
-        if let size = resource.value(forKey: "fileSize") as? Int64, size > 0 {
-            fallbackByteCount = size
-        } else if let size = resource.value(forKey: "fileSize") as? NSNumber, size.int64Value > 0 {
-            fallbackByteCount = size.int64Value
+        let result = await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
         }
+        guard !Task.isCancelled else { return }
+        fallbackPixelWidth = result.0
+        fallbackPixelHeight = result.1
+        fallbackByteCount = result.2
     }
 }
 
 private struct SelectiveDownloadView: View {
     @ObservedObject var coordinator: DownloadCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var previewItem: SelectiveMediaItem?
 
     private var state: SelectiveDownloadState? { coordinator.selectionState }
 
@@ -2459,12 +2832,11 @@ private struct SelectiveDownloadView: View {
     }
 
     private func selectiveMediaTile(_ item: SelectiveMediaItem) -> some View {
-        Button {
-            withAnimation(XHSDesign.animation(reduceMotion, XHSDesign.snappy)) {
-                coordinator.updateSelection(id: item.id, selected: !item.isSelected)
-            }
-        } label: {
-            ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .topTrailing) {
+            Button {
+                previewItem = item
+                AppFeedback.play(.navigation)
+            } label: {
                 CachedMediaThumbnail(item: item)
                     .aspectRatio(thumbnailAspectRatio(for: item), contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -2473,6 +2845,16 @@ private struct SelectiveDownloadView: View {
                             .strokeBorder(item.isSelected ? Color.coral : Color.primary.opacity(0.08),
                                           lineWidth: item.isSelected ? 2.5 : 0.5)
                     }
+                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .buttonStyle(PressableButtonStyle(scale: 0.97))
+            .accessibilityLabel(L10n.text(item.remote.isVideo ? "note.type.video" : "note.type.image"))
+
+            Button {
+                withAnimation(XHSDesign.animation(reduceMotion, XHSDesign.snappy)) {
+                    coordinator.updateSelection(id: item.id, selected: !item.isSelected)
+                }
+            } label: {
                 ZStack {
                     if item.isSelected {
                         Image(systemName: "checkmark.circle.fill")
@@ -2490,12 +2872,14 @@ private struct SelectiveDownloadView: View {
                     }
                 }
                 .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-                .padding(8)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .scaleEffect(item.isSelected && !reduceMotion ? 0.97 : 1)
-            .shadow(color: item.isSelected ? .coral.opacity(0.18) : .black.opacity(0.04), radius: 8, y: 3)
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(item.isSelected ? .isSelected : [])
         }
-        .buttonStyle(PressableButtonStyle(scale: 0.96))
+        .scaleEffect(item.isSelected && !reduceMotion ? 0.97 : 1)
+        .shadow(color: item.isSelected ? .coral.opacity(0.18) : .black.opacity(0.04), radius: 8, y: 3)
     }
 
     var body: some View {
@@ -2533,18 +2917,21 @@ private struct SelectiveDownloadView: View {
             .xhsSafeAreaBar(edge: .bottom, spacing: 0) {
                 if let state {
                     let selectedCount = state.items.filter(\.isSelected).count
+                    let allSelected = !state.items.isEmpty && selectedCount == state.items.count
                     let canSave = state.phase == .ready && selectedCount > 0
-                    XHSGlassContainer(spacing: 10) {
-                        HStack(spacing: 10) {
+                    XHSGlassContainer(spacing: 8) {
+                        HStack(spacing: 8) {
                             Button {
                                 withAnimation(XHSDesign.animation(reduceMotion, XHSDesign.snappy)) {
-                                    coordinator.selectAll(state.items.contains(where: { !$0.isSelected }))
+                                    coordinator.selectAll(!allSelected)
                                 }
                             } label: {
-                                Text(L10n.text("selection.all"))
+                                Text(L10n.text(allSelected ? "library.deselect_all" : "library.select_all"))
                                     .font(.footnote.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                                     .foregroundStyle(.primary)
-                                    .padding(.horizontal, 14)
+                                    .padding(.horizontal, 12)
                                     .frame(minHeight: 46)
                                     .contentShape(Capsule())
                                     .xhsGlass(interactive: true, in: Capsule())
@@ -2555,20 +2942,36 @@ private struct SelectiveDownloadView: View {
 
                             Spacer(minLength: 0)
 
-                            Text(L10n.format("selection.count", selectedCount, state.items.count))
-                                .font(.footnote.weight(.semibold).monospacedDigit())
-                                .contentTransition(.numericText(value: Double(selectedCount)))
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 46)
-                                .xhsGlass(in: Capsule())
+                            ViewThatFits(in: .horizontal) {
+                                Text(L10n.format("selection.count", selectedCount, state.items.count))
+                                    .font(.footnote.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .contentTransition(.numericText(value: Double(selectedCount)))
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 46)
+                                    .xhsGlass(in: Capsule())
+
+                                Text("\(selectedCount)/\(state.items.count)")
+                                    .font(.footnote.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .contentTransition(.numericText(value: Double(selectedCount)))
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 46)
+                                    .xhsGlass(in: Capsule())
+                            }
+                            .accessibilityLabel(L10n.format("selection.count", selectedCount, state.items.count))
 
                             Button {
                                 coordinator.saveSelection()
                             } label: {
                                 Text(L10n.text("selection.save"))
                                     .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 18)
+                                    .padding(.horizontal, 16)
                                     .frame(minHeight: 46)
                                     .contentShape(Capsule())
                                     .xhsGlass(tint: .coral, prominent: true, interactive: true, in: Capsule())
@@ -2592,9 +2995,137 @@ private struct SelectiveDownloadView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.text("common.cancel")) { coordinator.cancelSelection() }
                 }
+                if let state {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(L10n.text("detail.choose_later")) {
+                            coordinator.suspendSelection(taskID: state.taskID)
+                            AppFeedback.play(.navigation)
+                        }
+                        .accessibilityIdentifier("selection-choose-later")
+                    }
+                }
+            }
+            .fullScreenCover(item: $previewItem) { item in
+                SelectiveMediaPreviewSheet(item: item, coordinator: coordinator)
             }
         }
         .tint(.coral)
+    }
+}
+
+private struct SelectiveMediaPreviewSheet: View {
+    let item: SelectiveMediaItem
+    @ObservedObject var coordinator: DownloadCoordinator
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+
+    private var isSelected: Bool {
+        coordinator.selectionState?.items.first(where: { $0.id == item.id })?.isSelected ?? item.isSelected
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if item.remote.isVideo {
+                if let player {
+                    VideoPlayer(player: player)
+                        .ignoresSafeArea()
+                } else {
+                    ProgressView().tint(.white)
+                }
+            } else {
+                AsyncImage(url: item.remote.url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case .failure:
+                        if let fallback = item.remote.previewURL, fallback != item.remote.url {
+                            AsyncImage(url: fallback) { fallbackPhase in
+                                if case .success(let image) = fallbackPhase {
+                                    image
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                } else {
+                                    Image(systemName: "photo")
+                                        .font(.largeTitle)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
+                            Image(systemName: "photo")
+                                .font(.largeTitle)
+                                .foregroundStyle(.secondary)
+                        }
+                    case .empty:
+                        ProgressView().tint(.white)
+                    @unknown default:
+                        EmptyView()
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            XHSGlassContainer(spacing: 10) {
+                HStack {
+                    Button {
+                        AppFeedback.play(.navigation)
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                            .xhsGlass(tint: .black.opacity(0.28), interactive: true, darkOverlay: true, in: Circle())
+                    }
+                    .buttonStyle(.xhsGlass)
+                    .accessibilityLabel(L10n.text("common.close"))
+
+                    Spacer()
+
+                    Button {
+                        coordinator.updateSelection(id: item.id, selected: !isSelected)
+                    } label: {
+                        Label(
+                            L10n.text(isSelected ? "library.selected" : "library.select"),
+                            systemImage: isSelected ? "checkmark.circle.fill" : "circle"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
+                        .xhsGlass(
+                            tint: isSelected ? .coral : .black.opacity(0.28),
+                            prominent: isSelected,
+                            interactive: true,
+                            darkOverlay: !isSelected,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.xhsGlass)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+        }
+        .onAppear {
+            if item.remote.isVideo {
+                let avPlayer = AVPlayer(url: item.remote.url)
+                player = avPlayer
+                avPlayer.play()
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
+        }
+        .statusBarHidden()
     }
 }
 
@@ -2651,33 +3182,45 @@ private struct ManualInputView: View {
     @State private var input = ""
     @State private var isExtracting = false
     @State private var extractedCaption = ""
+    @State private var copiedExtracted = false
+    @State private var copyResetTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var extractTask: Task<Void, Never>?
 
-    private var hasLink: Bool { XHSURLDetector.containsSupportedLink(input) }
+    private var detectedLinks: [String] { XHSURLDetector.extract(from: input) }
+    private var hasLink: Bool { !detectedLinks.isEmpty }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextEditor(text: $input)
-                        .frame(minHeight: 150)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("manual-input-field")
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $input)
+                            .frame(minHeight: 150)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("manual-input-field")
+                        if input.isEmpty {
+                            Text(L10n.text("manual.input.placeholder"))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
+                        }
+                    }
 
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             manualLinkStatusBadge
                             Spacer(minLength: 0)
-                            manualPasteClipboardButton
+                            manualInputActionButtons
                         }
                         VStack(alignment: .leading, spacing: 8) {
                             manualLinkStatusBadge
-                            manualPasteClipboardButton
+                            manualInputActionButtons
                         }
                     }
-                    .animation(XHSDesign.animation(reduceMotion, XHSDesign.snappy), value: hasLink)
+                    .animation(XHSDesign.animation(reduceMotion, XHSDesign.snappy), value: detectedLinks.count)
                 } header: {
                     Text(L10n.text("manual.section.input"))
                 } footer: {
@@ -2689,9 +3232,12 @@ private struct ManualInputView: View {
                     Section {
                         Text(extractedCaption).textSelection(.enabled)
                         Button {
-                            coordinator.copyToClipboard(extractedCaption)
+                            copyExtractedCaption(extractedCaption)
                         } label: {
-                            Label(L10n.text("action.copy_caption"), systemImage: "doc.on.doc")
+                            Label(
+                                L10n.text(copiedExtracted ? "feed.copied" : "action.copy_caption"),
+                                systemImage: copiedExtracted ? "checkmark" : "doc.on.doc"
+                            )
                         }
                     } header: {
                         Text(L10n.text("manual.section.extracted"))
@@ -2747,9 +3293,9 @@ private struct ManualInputView: View {
                     } label: {
                         HStack {
                             Label {
-                                Text(L10n.text("action.copy_caption"))
+                                Text(L10n.text(copiedExtracted ? "feed.copied" : "action.copy_caption"))
                             } icon: {
-                                IconTile(systemImage: "text.quote", color: .purple, size: 28)
+                                IconTile(systemImage: copiedExtracted ? "checkmark" : "text.quote", color: .purple, size: 28)
                                     .opacity(isExtracting || !hasLink ? 0.45 : 1)
                             }
                             Spacer()
@@ -2773,6 +3319,8 @@ private struct ManualInputView: View {
         .onDisappear {
             extractTask?.cancel()
             extractTask = nil
+            copyResetTask?.cancel()
+            copyResetTask = nil
         }
         .alert(
             L10n.text("common.notice"),
@@ -2786,17 +3334,44 @@ private struct ManualInputView: View {
     }
 
     private var manualLinkStatusBadge: some View {
-        StatusBadge(
-            title: L10n.text(hasLink ? "manual.link_detected" : "manual.link_waiting"),
+        let count = detectedLinks.count
+        let title = count > 1
+            ? L10n.format("manual.links_detected_count", count)
+            : L10n.text(count == 1 ? "manual.link_detected" : "manual.link_waiting")
+        return StatusBadge(
+            title: title,
             systemImage: hasLink ? "checkmark.circle.fill" : "link",
             tint: hasLink ? .green : .secondary
         )
     }
 
+    private var manualInputActionButtons: some View {
+        HStack(spacing: 8) {
+            if !input.isEmpty {
+                Button(role: .destructive) {
+                    input = ""
+                    extractedCaption = ""
+                    copiedExtracted = false
+                    AppFeedback.play(.deactivation)
+                } label: {
+                    Text(L10n.text("common.clear"))
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("manual-clear-button")
+            }
+            manualPasteClipboardButton
+        }
+    }
+
     private var manualPasteClipboardButton: some View {
         Button {
             if let text = UIPasteboard.general.string, !text.isEmpty {
-                input = text
+                if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    input = text
+                } else {
+                    input = input.hasSuffix("\n") ? input + text : input + "\n" + text
+                }
                 AppFeedback.play(.confirmation)
             }
         } label: {
@@ -2811,6 +3386,17 @@ private struct ManualInputView: View {
         onSubmit(input, behavior)
     }
 
+    private func copyExtractedCaption(_ caption: String) {
+        coordinator.copyToClipboard(caption)
+        copiedExtracted = true
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
+            copiedExtracted = false
+        }
+    }
+
     private func extractCaption() {
         guard !isExtracting else { return }
         isExtracting = true
@@ -2820,9 +3406,14 @@ private struct ManualInputView: View {
         extractTask = Task {
             defer { isExtracting = false }
             do {
+                await WebSession.shared.ensureSynchronized()
+                guard !Task.isCancelled else { return }
                 let caption = try await XHSDownloader(policy: policy).extractDescription(from: text) { _ in }
                 guard !Task.isCancelled else { return }
                 extractedCaption = caption
+                if !caption.isEmpty {
+                    copyExtractedCaption(caption)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription

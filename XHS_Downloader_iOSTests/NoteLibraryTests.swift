@@ -293,7 +293,8 @@ struct NoteLibraryTests {
             card: true,
             source: source,
             destination: destination,
-            foregroundHeader: { AnyView(Color.clear.frame(height: 96)) }
+            foregroundHeader: { AnyView(Color.clear.frame(height: 96)) },
+            reduceMotion: false
         ))
         #expect(source.concealedCardID == "note-1")
         #expect(source.concealedContentID == "note-1")
@@ -404,7 +405,7 @@ struct NoteLibraryTests {
 
         let context = HeroMockTransitionContext(containerView: container, fromVC: readerVC, toVC: tabs)
         let heroScene = try #require(NoteHeroScene(
-            context: context, opening: false, card: true, source: source, destination: destination
+            context: context, opening: false, card: true, source: source, destination: destination, reduceMotion: false
         ))
         #expect(heroScene.cardFrame == card2MovedSlot)
         #expect(heroScene.from == card2MovedImageSlot)
@@ -483,7 +484,7 @@ struct NoteLibraryTests {
 
         let context = HeroMockTransitionContext(containerView: container, fromVC: readerVC, toVC: tabs)
         let heroScene = try #require(NoteHeroScene(
-            context: context, opening: false, card: true, source: source, destination: destination
+            context: context, opening: false, card: true, source: source, destination: destination, reduceMotion: false
         ))
         // Because unliked-note is gone from the feed, no neighbor card is concealed.
         #expect(source.concealedCardID == nil)
@@ -643,7 +644,8 @@ struct NoteLibraryTests {
             destination: destination,
             cardFooter: {
                 AnyView(NoteFeedCardFooter(author: "测试作者", avatarURL: nil, liked: true, isSelecting: false))
-            }
+            },
+            reduceMotion: false
         ))
 
         let footerView = try #require(heroScene.footerController?.view)
@@ -1963,6 +1965,11 @@ struct UXPolishAndDeepLinkTests {
 
         let shortLink = try #require(URL(string: "http://xhslink.com/n/7abcDEF123"))
         #expect(XHSAppLink.noteAppURL(noteID: "66821202000000001b01a005", sourceURL: shortLink) == nil)
+
+        let cnShortLink = try #require(URL(string: "https://xhslink.cn/n/7abcDEF123"))
+        #expect(XHSAppLink.noteAppURL(noteID: "66821202000000001b01a005", sourceURL: cnShortLink) == nil)
+        let cnSubdomainShortLink = try #require(URL(string: "https://m.xhslink.cn/a/xyz987"))
+        #expect(XHSAppLink.noteAppURL(noteID: "66821202000000001b01a005", sourceURL: cnSubdomainShortLink) == nil)
     }
 
     @Test @MainActor func appLinkOpenFallsBackToWebOnlyWhenDeepLinkFails() async throws {
@@ -2026,16 +2033,16 @@ struct UXPolishAndDeepLinkTests {
     }
 
     @Test func mediaThumbnailSizingKeepsPortraitNotesRetinaSharpAndCapsLongEdges() {
-        // Standard Xiaohongshu 3:4 & 9:16 assets keep full 1080px width instead of
-        // being crushed horizontally into a 720x720 box.
-        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1440) == CGSize(width: 1080, height: 1440))
-        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1920) == CGSize(width: 1080, height: 1920))
-        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1080) == CGSize(width: 1080, height: 1080))
+        // Standard Xiaohongshu 3:4, 9:16 & 1:1 assets target 768px width (~1.3x
+        // supersampled on 2-column @3x feed cards) while preserving aspect ratio.
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1440) == CGSize(width: 768, height: 1024))
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1920) == CGSize(width: 768, height: 1365))
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 1080) == CGSize(width: 768, height: 768))
 
-        // Large 12MP portrait camera photos scale down to 1080x1440 for RAM safety.
-        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 3024, pixelHeight: 4032) == CGSize(width: 1080, height: 1440))
+        // Large 12MP portrait camera photos scale down to 768x1024 for RAM safety.
+        #expect(MediaThumbnailSizing.targetSize(pixelWidth: 3024, pixelHeight: 4032) == CGSize(width: 768, height: 1024))
 
-        // Ultra-tall 1:3 comics cap the long edge at 2160 while staying wider than a 3x card.
+        // Ultra-tall 1:3 comics cap the long edge at 2160 while preserving portrait aspect.
         #expect(MediaThumbnailSizing.targetSize(pixelWidth: 1080, pixelHeight: 3240) == CGSize(width: 720, height: 2160))
 
         // Wide 16:9 landscape keeps at least 960px height.
@@ -2066,6 +2073,313 @@ struct UXPolishAndDeepLinkTests {
 
         await cache.remove(identifiers: ["asset-1"])
         #expect(await cache.image(for: "asset-1") == nil)
+    }
+
+    @Test func diskThumbnailCachePreservesExifOrientationAndSkipsHDR() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DiskThumbExifTests-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = MediaDiskThumbnailCache(directory: dir, maxBytes: 2 * 1024 * 1024)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let rawLandscape = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 300), format: format).image { ctx in
+            UIColor.systemRed.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 150))
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 150, width: 400, height: 150))
+        }
+        let rawCG = try #require(rawLandscape.cgImage)
+
+        // 1. Storing a 90°-rotated (.right) UIImage normalizes to upright .up portrait (300x400).
+        let rotatedRight = UIImage(cgImage: rawCG, scale: 1, orientation: .right)
+        #expect(rotatedRight.size == CGSize(width: 300, height: 400))
+        await cache.store(rotatedRight, for: "rotated-right")
+        let loadedRight = try #require(await cache.image(for: "rotated-right"))
+        #expect(loadedRight.imageOrientation == .up)
+        #expect(loadedRight.size == CGSize(width: 300, height: 400))
+        #expect(loadedRight.cgImage?.width == 300)
+        #expect(loadedRight.cgImage?.height == 400)
+
+        // 2. Reading a legacy JPEG already on disk with EXIF Orientation=6 (.right) also decodes upright (300x400).
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let legacyURL = cache.fileURL(for: "legacy-exif-6")
+        let destination = try #require(CGImageDestinationCreateWithURL(legacyURL as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, rawCG, [
+            kCGImagePropertyOrientation: CGImagePropertyOrientation.right.rawValue
+        ] as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+        let loadedLegacy = try #require(await cache.image(for: "legacy-exif-6"))
+        #expect(loadedLegacy.size == CGSize(width: 300, height: 400))
+        #expect(loadedLegacy.cgImage?.width == 300)
+        #expect(loadedLegacy.cgImage?.height == 400)
+
+        // 3. Explicit HDR / Gain-Map assets are never flattened to SDR JPEG on disk.
+        await cache.store(rawLandscape, for: "hdr-gainmap", isHDR: true)
+        #expect(await cache.image(for: "hdr-gainmap") == nil)
+    }
+
+    @Test func taskNotesPreserveFilesOnlyMediaRecords() throws {
+        var first = MediaAssetRecord(localIdentifier: "", fileName: "1.heic", isVideo: false, pixelWidth: 800, pixelHeight: 1000)
+        first.filesPaths = ["/tmp/archive/1.heic"]
+        var second = MediaAssetRecord(localIdentifier: "", fileName: "2.heic", isVideo: false, pixelWidth: 900, pixelHeight: 1200)
+        second.isLive = true
+        second.filesPaths = ["/tmp/archive/2.heic", "/tmp/archive/2.mov"]
+        var duplicateFirst = MediaAssetRecord(localIdentifier: "", fileName: "1-dup.heic", isVideo: false)
+        duplicateFirst.filesPaths = ["/tmp/archive/1.heic"]
+
+        var task = DownloadTaskRecord(
+            sourceText: "https://www.xiaohongshu.com/explore/files-only-1",
+            normalizedURL: "https://www.xiaohongshu.com/explore/files-only-1",
+            title: "纯文件保存",
+            noteText: "文案内容",
+            status: .completed
+        )
+        task.mediaAssets = [first, second, duplicateFirst]
+
+        let notes = NoteLibrary.notes(tasks: [task], media: [])
+        #expect(notes.count == 1)
+        let note = try #require(notes.first)
+        #expect(!note.isTextOnly)
+        #expect(note.identifiers == ["file:/tmp/archive/1.heic", "file:/tmp/archive/2.heic\n/tmp/archive/2.mov"])
+        #expect(note.media[0].width == 800 && note.media[0].height == 1000)
+        #expect(note.media[1].isLive == true && note.media[1].width == 900 && note.media[1].height == 1200)
+    }
+
+    @Test func libraryNoteMatchesTextOnlyFilter() {
+        let textNote = LibraryNote(
+            id: "text-1", title: "纯文案笔记", body: "没有图片的正文", author: "作者A",
+            avatarURL: nil, publishTime: nil, topics: ["随笔"], sourceURL: nil, date: .now, media: []
+        )
+        let imageNote = LibraryNote(
+            id: "img-1", title: "图文笔记", body: "带图正文", author: "作者B",
+            avatarURL: nil, publishTime: nil, topics: [], sourceURL: nil, date: .now,
+            media: [LibraryMedia(id: "p1")]
+        )
+        let videoNote = LibraryNote(
+            id: "vid-1", title: "视频笔记", body: "带视频正文", author: "作者C",
+            avatarURL: nil, publishTime: nil, topics: [], sourceURL: nil, date: .now,
+            media: [LibraryMedia(id: "v1", isVideo: true)]
+        )
+
+        #expect(textNote.matches(query: "", filter: 4))
+        #expect(textNote.matches(query: "随笔", filter: 4))
+        #expect(textNote.matches(query: "自定义备注", filter: 4, remark: "自定义备注"))
+        #expect(!textNote.matches(query: "不存在", filter: 4))
+        #expect(textNote.matches(query: "", filter: 0))
+        #expect(textNote.matches(query: "", filter: 1))
+        #expect(!textNote.matches(query: "", filter: 2))
+        #expect(!textNote.matches(query: "", filter: 3))
+
+        #expect(!imageNote.matches(query: "", filter: 4))
+        #expect(imageNote.matches(query: "", filter: 1))
+        #expect(!videoNote.matches(query: "", filter: 4))
+        #expect(videoNote.matches(query: "", filter: 2))
+    }
+
+    @Test @MainActor func heroReturnPolicyBlocksControlsAndValidatesMediaSourceFrame() {
+        // P1-1: UIControl and descendants (such as video timeline sliders) block drags in both directions.
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let scroll = UIScrollView(frame: container.bounds)
+        let slider = UISlider(frame: CGRect(x: 20, y: 200, width: 300, height: 40))
+        let sliderKnob = UIView(frame: CGRect(x: 10, y: 5, width: 24, height: 24))
+        let button = UIButton(type: .system)
+        let plainImage = UIImageView(frame: CGRect(x: 0, y: 0, width: 390, height: 390))
+        slider.addSubview(sliderKnob)
+        scroll.addSubview(slider)
+        scroll.addSubview(button)
+        scroll.addSubview(plainImage)
+        container.addSubview(scroll)
+
+        #expect(NoteHeroReturnPolicy.shouldBlockDrag(for: slider))
+        #expect(NoteHeroReturnPolicy.shouldBlockDrag(for: sliderKnob))
+        #expect(NoteHeroReturnPolicy.shouldBlockDrag(for: button))
+        #expect(!NoteHeroReturnPolicy.shouldBlockDrag(for: plainImage))
+        #expect(!NoteHeroReturnPolicy.shouldBlockDrag(for: scroll))
+        #expect(!NoteHeroReturnPolicy.shouldBlockDrag(for: nil))
+
+        // P2-3: card == false MediaViewer dismiss rejects off-screen TabView pages and fits inside viewport.
+        let viewport = CGRect(x: 0, y: 112, width: 402, height: 320)
+        let scrollBounds = CGRect(x: 0, y: 112, width: 402, height: 668)
+        let fallback = CGRect(x: 0, y: 200, width: 402, height: 536)
+        let imageSize = CGSize(width: 1200, height: 1600)
+
+        let offscreenPage = CGRect(x: 453, y: 112, width: 240, height: 320)
+        let resolvedOffscreen = NoteHeroFrameResolver.resolveMediaSourceImageFrame(
+            measuredImage: offscreenPage, viewport: viewport, scrollBounds: scrollBounds,
+            imageSize: imageSize, fallback: fallback
+        )
+        #expect(abs(resolvedOffscreen.minX - 81) < 0.01)
+        #expect(abs(resolvedOffscreen.minY - 112) < 0.01)
+        #expect(abs(resolvedOffscreen.width - 240) < 0.01)
+        #expect(abs(resolvedOffscreen.height - 320) < 0.01)
+
+        // Touching-edge frame at x == viewport.maxX is also rejected as off-screen.
+        let touchingEdge = CGRect(x: 402, y: 112, width: 240, height: 320)
+        let resolvedTouching = NoteHeroFrameResolver.resolveMediaSourceImageFrame(
+            measuredImage: touchingEdge, viewport: viewport, scrollBounds: scrollBounds,
+            imageSize: imageSize, fallback: fallback
+        )
+        #expect(abs(resolvedTouching.minX - 81) < 0.01)
+
+        // On-screen image frame intersecting viewport is preserved verbatim.
+        let onscreenFrame = CGRect(x: 81, y: 112, width: 240, height: 320)
+        #expect(NoteHeroFrameResolver.resolveMediaSourceImageFrame(
+            measuredImage: onscreenFrame, viewport: viewport, scrollBounds: scrollBounds,
+            imageSize: imageSize, fallback: fallback
+        ) == onscreenFrame)
+
+        // Viewport scrolled completely off-screen falls back instead of flying off-screen.
+        let scrolledOffViewport = CGRect(x: 0, y: -400, width: 402, height: 320)
+        #expect(NoteHeroFrameResolver.resolveMediaSourceImageFrame(
+            measuredImage: CGRect(x: 81, y: -400, width: 240, height: 320),
+            viewport: scrolledOffViewport, scrollBounds: scrollBounds,
+            imageSize: imageSize, fallback: fallback
+        ) == fallback)
+    }
+
+    @Test @MainActor func heroSceneHandlesInterruptReturnReduceMotionMissingSourceOpenAndTeardown() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let rootVC = UIViewController()
+        window.rootViewController = rootVC
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        let container = UIView(frame: window.bounds)
+        window.addSubview(container)
+        defer { container.removeFromSuperview() }
+        let readerVC = UIViewController()
+        readerVC.view.frame = container.bounds
+        container.addSubview(readerVC.view)
+
+        // P1-2: Text-only note (no movingImage) caught via interruptReturn computes frame from stageLayer
+        // instead of teleporting back to full screen.
+        let textSource = NoteHeroGeometry()
+        textSource.selectedID = "text-note"
+        textSource.register(CGRect(x: 8, y: 180, width: 188, height: 220), role: "card", id: "text-note")
+        textSource.register(CGRect(x: 0, y: 0, width: 402, height: 874), role: "scroll", id: "feed")
+        let textDest = NoteHeroGeometry()
+        textDest.selectedID = "text-note"
+        textDest.image = nil
+        let textContext = HeroMockTransitionContext(containerView: container, fromVC: readerVC, toVC: rootVC)
+        let textScene = try #require(NoteHeroScene(
+            context: textContext, opening: false, card: true,
+            source: textSource, destination: textDest, reduceMotion: false
+        ))
+        let anchor = CGPoint(x: 201, y: 437)
+        textScene.follow(translation: CGPoint(x: 110, y: 35), anchor: anchor, edge: true)
+        let resumed = textScene.interruptReturn(anchor: anchor, edge: true)
+        #expect(abs(resumed.x - 110) < 1.0)
+        #expect(abs(resumed.y - 35) < 1.0)
+        textScene.complete(false)
+
+        // P1-3: Reduce Motion open & dismiss crossfade cleanly without concealing the live source card.
+        let rmSource = NoteHeroGeometry()
+        rmSource.selectedID = "rm-note"
+        rmSource.register(CGRect(x: 8, y: 180, width: 188, height: 220), role: "card", id: "rm-note")
+        rmSource.register(CGRect(x: 8, y: 180, width: 188, height: 150), role: "image", id: "rm-note")
+        rmSource.register(CGRect(x: 0, y: 0, width: 402, height: 874), role: "scroll", id: "feed")
+        let rmDest = NoteHeroGeometry()
+        rmDest.selectedID = "rm-note"
+        rmDest.image = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 160)).image { _ in }
+        rmDest.register(CGRect(x: 0, y: 112, width: 402, height: 320), role: "image", id: "rm-note")
+        rmDest.register(CGRect(x: 0, y: 112, width: 402, height: 320), role: "viewport", id: "rm-note")
+
+        let openReaderVC = UIViewController()
+        let rmOpenContext = HeroMockTransitionContext(containerView: container, fromVC: rootVC, toVC: openReaderVC)
+        let rmOpenScene = try #require(NoteHeroScene(
+            context: rmOpenContext, opening: true, card: true,
+            source: rmSource, destination: rmDest, reduceMotion: true
+        ))
+        #expect(rmSource.concealedCardID == nil)
+        #expect(rmOpenScene.transitionRoot.alpha == 0)
+        var rmOpenSettled = false
+        rmOpenScene.settle(expanded: true) { rmOpenSettled = true }
+        for _ in 0..<30 where !rmOpenSettled { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(rmOpenSettled)
+        #expect(rmOpenScene.transitionRoot.alpha == 1)
+        rmOpenScene.complete(true)
+
+        let rmDismissContext = HeroMockTransitionContext(containerView: container, fromVC: openReaderVC, toVC: rootVC)
+        let rmDismissScene = try #require(NoteHeroScene(
+            context: rmDismissContext, opening: false, card: true,
+            source: rmSource, destination: rmDest, reduceMotion: true
+        ))
+        #expect(rmSource.concealedCardID == nil)
+        #expect(rmDismissScene.transitionRoot.alpha == 1)
+        var rmDismissSettled = false
+        rmDismissScene.settle(expanded: false) { rmDismissSettled = true }
+        for _ in 0..<30 where !rmDismissSettled { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(rmDismissSettled)
+        #expect(rmDismissScene.transitionRoot.alpha == 0)
+        rmDismissScene.complete(true)
+
+        // P1-4: Opening without a live source card starts at full bounds with alpha=0, scale=0.96
+        // and animates smoothly to alpha=1, identity transform.
+        let noCardSource = NoteHeroGeometry()
+        noCardSource.selectedID = "missing-card"
+        noCardSource.pruneCards(keeping: [])
+        let noCardDest = NoteHeroGeometry()
+        noCardDest.selectedID = "missing-card"
+        noCardDest.image = rmDest.image
+        let noCardReaderVC = UIViewController()
+        let noCardContext = HeroMockTransitionContext(containerView: container, fromVC: rootVC, toVC: noCardReaderVC)
+        let noCardScene = try #require(NoteHeroScene(
+            context: noCardContext, opening: true, card: true,
+            source: noCardSource, destination: noCardDest, reduceMotion: false
+        ))
+        #expect(noCardScene.cardMask.frame == container.bounds)
+        #expect(noCardScene.stage.alpha == 0)
+        #expect(abs(noCardScene.stage.transform.a - 0.96) < 0.01)
+        var noCardSettled = false
+        noCardScene.settle(expanded: true) { noCardSettled = true }
+        for _ in 0..<30 where !noCardSettled { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(noCardSettled)
+        #expect(noCardScene.stage.alpha == 1)
+        #expect(noCardScene.stage.transform == .identity)
+        noCardScene.complete(true)
+
+        // P0-1: dismantleUIViewController tears down an active modal host cleanly.
+        let teardownWindow = UIWindow(windowScene: scene)
+        teardownWindow.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let presenter = NoteHeroPresenter()
+        teardownWindow.rootViewController = presenter
+        teardownWindow.isHidden = false
+        defer { teardownWindow.isHidden = true }
+        teardownWindow.layoutIfNeeded()
+
+        struct TeardownItem: Identifiable, Sendable { let id = "teardown-item" }
+        let teardownSource = NoteHeroGeometry()
+        teardownSource.selectedID = "teardown-item"
+        let teardownDest = NoteHeroGeometry()
+        teardownDest.selectedID = "teardown-item"
+        let representation = NoteHeroPresentation(
+            item: Binding<TeardownItem?>.constant(TeardownItem()),
+            card: true,
+            source: teardownSource,
+            destination: teardownDest
+        ) { _, _ in
+            Color.clear
+        }
+        let coordinator = representation.makeCoordinator()
+        coordinator.presenter = presenter
+        coordinator.update()
+        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<120 {
+            if let presented = presenter.presentedViewController, !presented.isBeingPresented {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(presenter.presentedViewController != nil)
+        NoteHeroPresentation.dismantleUIViewController(presenter, coordinator: coordinator)
+        for _ in 0..<80 where presenter.presentedViewController != nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(presenter.presentedViewController == nil)
+        #expect(teardownSource.concealedCardID == nil)
     }
 
     @Test func taskDetailHeroBridgeSelectsVisibleImageStateDeterministically() {

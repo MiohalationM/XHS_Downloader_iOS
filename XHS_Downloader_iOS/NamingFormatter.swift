@@ -59,6 +59,9 @@ enum NamingFormatter {
                                   indexPart: indexPart,
                                   timeZone: preferences.timeZone)
             if let sanitized = sanitize(rendered), !sanitized.isEmpty {
+                if validationError(preferences.template) == nil && templateIncludesIndex(preferences.template) {
+                    return sanitized
+                }
                 return sanitized + "_" + indexPart
             }
         }
@@ -66,6 +69,18 @@ enum NamingFormatter {
         let fallback = fallbackPostId ?? metadata.title ?? metadata.userName ?? "xhs"
         let sanitizedFallback = sanitize(fallback) ?? "xhs"
         return sanitizedFallback + "_" + indexPart
+    }
+
+    private static func templateIncludesIndex(_ template: String) -> Bool {
+        let range = NSRange(template.startIndex..<template.endIndex, in: template)
+        for match in placeholderRegex.matches(in: template, range: range) {
+            guard match.numberOfRanges > 1 else { continue }
+            let token = (template as NSString).substring(with: match.range(at: 1))
+            if token == "index" || token == "index_padded" {
+                return true
+            }
+        }
+        return false
     }
 
     static func validationError(_ template: String) -> String? {

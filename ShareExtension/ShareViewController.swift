@@ -204,27 +204,68 @@ final class ShareViewController: UIViewController {
         let request = ImportRequest(text: sharedText, source: .share, behavior: behavior)
         do {
             try ImportInbox.shared().append(request)
+            submittedRequest = request
+            if feedbackEnabled { confirmationFeedback.impactOccurred(intensity: 0.8) }
+            statusLabel.text = text("已加入，正在打开下载器…", "Added. Opening the downloader…")
+            ExperimentalAppHandoff.open(request.handoffURL, from: self) { [weak self] success in
+                guard let self, !self.didFinish else { return }
+                if success { self.finish() }
+                else { self.showRetainedRequest() }
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !self.didFinish else { return }
+                self.showRetainedRequest()
+            }
+            return
         } catch {
+            // App Group container unavailable (e.g. LiveContainer or stripped
+            // entitlements): fall back to direct URL-scheme handoff.
+        }
+
+        let compactText = sharedText.count > 4096
+            ? ImportText.extractLinks(from: sharedText).joined(separator: "\n")
+            : sharedText
+        let fallbackRequest = ImportRequest(id: request.id, text: compactText, source: .share, behavior: behavior)
+        guard let fallbackURL = fallbackRequest.directImportURL else {
             spinner.stopAnimating()
             actionStack.isUserInteractionEnabled = true
             actionStack.alpha = 1
-            statusLabel.text = text("无法保存分享，请重试：", "Could not save share. Please retry: ") + error.localizedDescription
+            statusLabel.text = text(
+                "无法保存分享，请复制链接后在下载器中粘贴。",
+                "Could not save share. Please copy the link and paste it in the downloader."
+            )
             if feedbackEnabled { resultFeedback.notificationOccurred(.error) }
             return
         }
-        submittedRequest = request
+        submittedRequest = fallbackRequest
         if feedbackEnabled { confirmationFeedback.impactOccurred(intensity: 0.8) }
-        statusLabel.text = text("已加入，正在打开下载器…", "Added. Opening the downloader…")
-        ExperimentalAppHandoff.open(request.handoffURL, from: self) { [weak self] success in
+        statusLabel.text = text("正在打开下载器…", "Opening the downloader…")
+        ExperimentalAppHandoff.open(fallbackURL, from: self) { [weak self] success in
             guard let self, !self.didFinish else { return }
-            if success { self.finish() }
-            else { self.showRetainedRequest() }
+            if success {
+                self.finish()
+            } else {
+                self.showDirectHandoffFailure()
+            }
         }
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard let self, !self.didFinish else { return }
-            self.showRetainedRequest()
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, !self.didFinish, self.spinner.isAnimating else { return }
+            self.showDirectHandoffFailure()
         }
+    }
+
+    private func showDirectHandoffFailure() {
+        spinner.stopAnimating()
+        submittedRequest = nil
+        actionStack.isUserInteractionEnabled = true
+        actionStack.alpha = 1
+        statusLabel.text = text(
+            "无法通过共享容器保存且未能自动打开下载器，请复制链接后手动粘贴。",
+            "Shared storage is unavailable and the app could not open automatically. Please copy the link and paste it in XHS Downloader."
+        )
+        if feedbackEnabled { resultFeedback.notificationOccurred(.error) }
     }
 
     private func showRetainedRequest() {

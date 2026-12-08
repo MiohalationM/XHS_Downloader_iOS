@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import Photos
+import WebKit
 import UniformTypeIdentifiers
 
 /// Settings open on an overview: the account, the three switches people touch
@@ -37,9 +39,9 @@ struct SettingsView: View {
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, minHeight: 46)
                                 .contentShape(Capsule())
+                                .xhsGlass(tint: .coral, prominent: true, interactive: true, in: Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .xhsGlass(tint: .coral, prominent: true, interactive: true, in: Capsule())
+                        .buttonStyle(.xhsGlass)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets())
                         .accessibilityIdentifier("settings-sign-in")
@@ -567,9 +569,9 @@ private struct AccountSettingsView: View {
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity, minHeight: 46)
                         .contentShape(Capsule())
+                        .xhsGlass(tint: .coral, prominent: true, interactive: true, in: Capsule())
                 }
-                .buttonStyle(.plain)
-                .xhsGlass(tint: .coral, prominent: true, interactive: true, in: Capsule())
+                .buttonStyle(.xhsGlass)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
             } footer: {
@@ -578,8 +580,8 @@ private struct AccountSettingsView: View {
                 }
             }
 
-            if session.account != nil {
-                Section {
+            Section {
+                if session.account != nil {
                     Button(role: .destructive) {
                         Task {
                             await session.logout()
@@ -589,7 +591,19 @@ private struct AccountSettingsView: View {
                     } label: {
                         Label(L10n.text("settings.account.sign_out"), systemImage: "rectangle.portrait.and.arrow.right")
                     }
-                } footer: {
+                }
+                Button(role: .destructive) {
+                    Task {
+                        await clearBrowserCookies()
+                        statusMessage = L10n.text("settings.account.browser_cleared")
+                        AppFeedback.play(.success)
+                    }
+                } label: {
+                    Label(L10n.text("settings.account.clear_browser"), systemImage: "trash")
+                }
+                .accessibilityIdentifier("settings-clear-browser-cookies")
+            } footer: {
+                if session.account != nil {
                     Text(L10n.text("settings.account.hint"))
                 }
             }
@@ -655,6 +669,23 @@ private struct AccountSettingsView: View {
 
     private func refreshConfiguredHosts() {
         configuredHosts = Set(SessionVault.hosts.filter { SessionVault.hasCookie($0) })
+    }
+
+    /// Clears only WebKit and HTTPCookieStorage cookies for Xiaohongshu/RedNote
+    /// domains while preserving manual Keychain cookies in `SessionVault`.
+    private func clearBrowserCookies() async {
+        let dataStore = session.dataStore
+        let cookies = await dataStore.httpCookieStore.allCookies()
+        for cookie in cookies where WebSession.trusted(cookie.domain) {
+            await dataStore.httpCookieStore.deleteCookie(cookie)
+        }
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] where WebSession.trusted(cookie.domain) {
+            HTTPCookieStorage.shared.deleteCookie(cookie)
+        }
+        let records = await dataStore.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
+        let own = records.filter { WebSession.trusted($0.displayName) }
+        await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: own)
+        await session.synchronize()
     }
 
     private func flushPendingBrowserImport() {
@@ -746,6 +777,13 @@ private struct MediaSettingsView: View {
                         Text(L10n.text("caption." + value.rawValue)).tag(value)
                     }
                 }
+                if settings.policy.destination == .photos {
+                    Text(L10n.text("settings.files_only_hint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                }
             }
         }
         .settingsPage(L10n.text("settings.group.media"))
@@ -779,7 +817,10 @@ private struct ArchiveSettingsView: View {
                 ], selection: $settings.policy.destination.feedbackSelection())
             }
 
-            SettingsSectionBlock(header: L10n.text("destination.files")) {
+            SettingsSectionBlock(
+                header: L10n.text("destination.files"),
+                footer: settings.policy.destination == .photos ? L10n.text("settings.files_only_hint") : nil
+            ) {
                 Button {
                     showsDirectoryPicker = true
                 } label: {
@@ -826,7 +867,9 @@ private struct ArchiveSettingsView: View {
                     Toggle(L10n.text("settings.skip_existing"), isOn: $settings.policy.skipExisting.feedbackSelection())
                         .tint(.coral)
                 }
-                SettingsRowDivider()
+            }
+
+            SettingsSectionBlock(footer: L10n.text("settings.write_publish_time.hint")) {
                 SettingsCardRow {
                     Toggle(L10n.text("settings.write_publish_time"), isOn: $settings.policy.writePublishTime.feedbackSelection())
                         .tint(.coral)
@@ -963,9 +1006,9 @@ private struct ArchiveSettingsView: View {
                 .padding(.horizontal, 12)
                 .frame(minHeight: 32)
                 .contentShape(Capsule())
+                .xhsGlass(tint: selected ? .coral : nil, prominent: selected, interactive: true, in: Capsule())
         }
-        .buttonStyle(.plain)
-        .xhsGlass(tint: selected ? .coral : nil, prominent: selected, interactive: true, in: Capsule())
+        .buttonStyle(.xhsGlass)
     }
 
     /// The preview uses the same formatter as the download pipeline, so what the
@@ -1152,7 +1195,7 @@ private struct InteractionSettingsView: View {
             }
 
             SettingsSectionBlock(header: L10n.text("settings.system"),
-                                 footer: L10n.text("notification.completed") + " · " + L10n.text("notification.failed")) {
+                                 footer: L10n.text("settings.notifications.hint")) {
                 SettingsCardRow {
                     Toggle(L10n.text("settings.notifications"), isOn: $settings.notifications.feedbackSelection())
                         .tint(.coral)
@@ -1217,6 +1260,19 @@ private struct StorageSettingsView: View {
                 } label: {
                     Label(L10n.text("settings.storage.clear_previews"), systemImage: "trash")
                 }
+
+                Button {
+                    Task {
+                        await coordinator.clearPendingTransferCaches()
+                        await refreshStorage()
+                        statusMessage = L10n.text("settings.storage.pending_cleared")
+                        AppFeedback.play(.success)
+                    }
+                } label: {
+                    Label(L10n.text("settings.storage.clear_pending"), systemImage: "arrow.triangle.2.circlepath.circle")
+                }
+                .disabled(isWorking)
+                .accessibilityIdentifier("settings-clear-pending")
             } header: {
                 Text(L10n.text("settings.group.storage"))
             }
@@ -1290,8 +1346,9 @@ private struct StorageSettingsView: View {
                 Menu {
                     Button(L10n.text("settings.storage.export_json")) { export(.json) }
                     Button(L10n.text("settings.storage.export_csv")) { export(.csv) }
-                        .disabled(coordinator.tasks.isEmpty)
+                        .disabled(coordinator.notes.isEmpty)
                     Button(L10n.text("settings.storage.export_zip")) { export(.zip) }
+                        .disabled(coordinator.notes.isEmpty)
                 } label: {
                     HStack {
                         Label(L10n.text("settings.storage.export"), systemImage: "square.and.arrow.up.on.square")
@@ -1309,8 +1366,7 @@ private struct StorageSettingsView: View {
                 .disabled(isWorking)
 
                 if let backupSummary {
-                    Label(L10n.format("settings.storage.imported", backupSummary.added,
-                                      backupSummary.merged, backupSummary.skipped),
+                    Label(backupSummary.localizedSplitSummary,
                           systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(.green)
@@ -1366,7 +1422,9 @@ private struct StorageSettingsView: View {
     }
 
     private var backupType: UTType {
-        UTType(filenameExtension: BackupDocument.fileExtension) ?? .data
+        UTType(filenameExtension: BackupDocument.fileExtension, conformingTo: .json)
+            ?? UTType(filenameExtension: BackupDocument.fileExtension)
+            ?? .data
     }
 
     private func legend(_ title: String, _ value: Int64, _ color: Color) -> some View {
@@ -1410,10 +1468,22 @@ private struct StorageSettingsView: View {
                     payload.likedNotes = coordinator.likedNotes
                     payload.bookmarkedNotes = coordinator.bookmarkedNotes
                     payload.authorRemarks = coordinator.authorRemarks
+                    payload.hiddenMediaIDs = coordinator.hiddenMediaIDs
+                    payload.sortOrder = settings.defaults.string(forKey: "library.sortOrder")
                     payload.settings = coordinator.exportSettingsSnapshot()
                     url = try await BackupService.shared.exportJSON(tasks: tasks, library: payload)
                 case .csv:
-                    url = try await BackupService.shared.exportCSV(tasks)
+                    let csvData = await BackupService.shared.exportCSV(notes: notes)
+                    let directory = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("Exports", isDirectory: true)
+                        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let formatter = DateFormatter()
+                    formatter.locale = Locale(identifier: "en_US_POSIX")
+                    formatter.dateFormat = "yyyyMMdd-HHmmss"
+                    let csvURL = directory.appendingPathComponent("xhs-notes-\(formatter.string(from: Date())).csv")
+                    try csvData.write(to: csvURL, options: .atomic)
+                    url = csvURL
                 case .zip:
                     let archive = try await BackupService.shared.exportArchive(notes)
                     url = archive.url
@@ -1495,11 +1565,13 @@ private struct AboutSettingsView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var coordinator: DownloadCoordinator
     @ObservedObject private var session = WebSession.shared
+    @Environment(\.openURL) private var openURL
     @State private var isCheckingUpdate = false
     @State private var isWorking = false
     @State private var exportFile: ExportFile?
     @State private var activeDiagnosticsURL: URL?
     @State private var statusMessage: String?
+    @State private var updateReleaseURL: URL?
 
     var body: some View {
         Form {
@@ -1588,7 +1660,29 @@ private struct AboutSettingsView: View {
         .onDisappear {
             if exportFile == nil { cleanupDiagnosticsFile() }
         }
-        .settingsAlert($statusMessage)
+        .alert(L10n.text("common.notice"), isPresented: Binding(
+            get: { statusMessage != nil },
+            set: {
+                if !$0 {
+                    statusMessage = nil
+                    updateReleaseURL = nil
+                }
+            }
+        )) {
+            if let releaseURL = updateReleaseURL {
+                Button(L10n.text("settings.update.open_release")) {
+                    openURL(releaseURL)
+                    statusMessage = nil
+                    updateReleaseURL = nil
+                }
+            }
+            Button(L10n.text("common.ok"), role: .cancel) {
+                statusMessage = nil
+                updateReleaseURL = nil
+            }
+        } message: {
+            Text(statusMessage ?? "")
+        }
     }
 
     private func cleanupDiagnosticsFile() {
@@ -1597,22 +1691,74 @@ private struct AboutSettingsView: View {
         try? FileManager.default.removeItem(at: url)
     }
 
+    private static func photoAuthorizationLabel(_ status: PHAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: return "authorized"
+        case .limited: return "limited"
+        case .denied: return "denied"
+        case .restricted: return "restricted"
+        case .notDetermined: return "notDetermined"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private static func archiveDirectoryStatus(_ bookmark: Data?) -> String {
+        guard let bookmark else { return "none" }
+        return ArchiveDirectory.isUsable(bookmark) ? "usable" : "unavailable"
+    }
+
+    private static func redactDiagnosticText(_ raw: String) -> String {
+        var sanitized = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let urlRegex = try? NSRegularExpression(pattern: #"https?://[^\s<>"]+"#, options: [.caseInsensitive]) {
+            let matches = urlRegex.matches(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized)).reversed()
+            for match in matches {
+                guard let range = Range(match.range, in: sanitized) else { continue }
+                let candidate = String(sanitized[range])
+                sanitized.replaceSubrange(range, with: BackupEntry.redactedURL(candidate))
+            }
+        }
+        if let pathRegex = try? NSRegularExpression(pattern: #"/(?:private|var|Users)/[^\s,;:)]+"#) {
+            let range = NSRange(sanitized.startIndex..., in: sanitized)
+            sanitized = pathRegex.stringByReplacingMatches(in: sanitized, range: range, withTemplate: "<path>")
+        }
+        if sanitized.count > 200 {
+            sanitized = String(sanitized.prefix(200)) + "…"
+        }
+        return sanitized
+    }
+
     /// Diagnostics must never leak credentials: cookies, proxy credentials and
     /// absolute private paths are stripped before the report is written.
     private func exportDiagnostics() async {
         isWorking = true
         defer { isWorking = false }
+        let usage = await SettingsView.loadStorage()
+        let photoAuth = Self.photoAuthorizationLabel(PHPhotoLibrary.authorizationStatus(for: .readWrite))
         var lines: [String] = []
         lines.append("XHS Downloader \(SettingsView.versionString)")
         lines.append("iOS \(UIDevice.current.systemVersion) · \(UIDevice.current.model)")
         lines.append("tasks=\(coordinator.tasks.count) waiting=\(coordinator.waitingCount) failed=\(coordinator.failedCount)")
         lines.append("notes=\(coordinator.notes.count) noteMedia=\(coordinator.notes.flatMap(\.mediaAssets).count) loaded=\(coordinator.isLoaded) loadFailed=\(coordinator.loadError != nil)")
         let policy = settings.policy
+        lines.append("photosAuth=\(photoAuth) archiveDirectory=\(Self.archiveDirectoryStatus(policy.filesBookmark))")
+        lines.append("storage=total:\(usage.total) previews:\(usage.previews) avatars:\(usage.avatars) pending:\(usage.pending)")
         lines.append("destination=\(policy.destination.rawValue) image=\(policy.imageFormat.rawValue) video=\(policy.videoPreference.rawValue)")
         lines.append("captions=\(policy.captionFormat.rawValue) naming=\(policy.namingEnabled)")
         lines.append("timeout=\(Int(policy.timeout)) retries=\(policy.retries) interval=\(policy.requestInterval)")
         lines.append("proxy=\(policy.proxy.isEmpty ? "none" : "configured") mediaProxy=\(policy.proxyMedia)")
         lines.append("account=\(session.account == nil ? "signed-out" : "signed-in")")
+        let recentFailures = coordinator.tasks
+            .filter { ($0.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(5)
+        if !recentFailures.isEmpty {
+            let iso = ISO8601DateFormatter()
+            for (index, failedTask) in recentFailures.enumerated() {
+                let message = Self.redactDiagnosticText(failedTask.errorMessage ?? "")
+                lines.append("failure[\(index)] status=\(failedTask.status.rawValue) updated=\(iso.string(from: failedTask.updatedAt)) msg=\(message)")
+            }
+        }
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("xhs-diagnostics-\(Int(Date().timeIntervalSince1970)).txt")
         do {
@@ -1621,6 +1767,7 @@ private struct AboutSettingsView: View {
             activeDiagnosticsURL = file
             exportFile = ExportFile(url: file)
         } catch {
+            updateReleaseURL = nil
             statusMessage = error.localizedDescription
             AppFeedback.play(.error)
         }
@@ -1631,6 +1778,7 @@ private struct AboutSettingsView: View {
     private func checkForUpdates() async {
         isCheckingUpdate = true
         defer { isCheckingUpdate = false }
+        updateReleaseURL = nil
         guard let url = URL(string: "https://api.github.com/repos/MiohalationM/XHS_Downloader_iOS/releases/latest") else {
             statusMessage = L10n.text("settings.about.update_unknown")
             return
@@ -1661,11 +1809,19 @@ private struct AboutSettingsView: View {
             }
             let latest = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
             let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-            statusMessage = SettingsView.isVersion(latest, newerThan: current)
-                ? L10n.format("settings.about.update_available", latest)
-                : L10n.text("settings.about.up_to_date")
+            if SettingsView.isVersion(latest, newerThan: current) {
+                let candidateURL = (object["html_url"] as? String)
+                    .flatMap(URL.init(string:))
+                    .flatMap { ["https", "http"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
+                updateReleaseURL = candidateURL ?? URL(string: "https://github.com/MiohalationM/XHS_Downloader_iOS/releases")
+                statusMessage = L10n.format("settings.about.update_available", latest)
+            } else {
+                updateReleaseURL = nil
+                statusMessage = L10n.text("settings.about.up_to_date")
+            }
             AppFeedback.play(.success)
         } catch {
+            updateReleaseURL = nil
             statusMessage = L10n.text("settings.about.update_unknown")
             AppFeedback.play(.warning)
         }

@@ -743,6 +743,7 @@ struct ReviewRegressionTests {
         while Date() < deadline1, firstCoordinator.tasks.contains(where: { [.queued, .downloading].contains($0.status) }) {
             try await Task.sleep(for: .milliseconds(30))
         }
+        await firstCoordinator.flushPersistence()
         var legacyTask = try #require(firstCoordinator.tasks.first)
         #expect(legacyTask.status == .partial)
         let resourceKey = try #require(legacyTask.resourceResults?.keys.first)
@@ -795,6 +796,538 @@ struct ReviewRegressionTests {
         defer { try? FileManager.default.removeItem(at: exported.url.deletingLastPathComponent()) }
         #expect(exported.failures.isEmpty, "ZIP export must succeed with 0 failures after legacy healing")
     }
+
+    @Test func applySessionCookiesLetsManualCookiesOverrideGuestWebKitCookies() throws {
+        let merged = XHSDownloader.mergedCookieHeader(
+            webCookieHeader: "a1=guest_a1; web_session=guest_sess; gid=guest_gid",
+            manualCookieHeader: "web_session=manual_sess; a1=manual_a1; token=abc==1"
+        )
+        let pairs = Dictionary(
+            uniqueKeysWithValues: merged.split(separator: ";").compactMap { raw -> (String, String)? in
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                guard let eq = trimmed.firstIndex(of: "=") else { return nil }
+                return (String(trimmed[..<eq]), String(trimmed[trimmed.index(after: eq)...]))
+            }
+        )
+        #expect(pairs["a1"] == "manual_a1")
+        #expect(pairs["web_session"] == "manual_sess")
+        #expect(pairs["gid"] == "guest_gid")
+        #expect(pairs["token"] == "abc==1")
+        #expect(merged.components(separatedBy: "web_session=").count == 2, "duplicate cookie names must be deduplicated")
+
+        let host = "www.rednote.com"
+        let url = try #require(URL(string: "https://\(host)/explore/673f8c2a000000001e034b21"))
+        let previousManual = SessionVault.cookie(host)
+        let previousCookies = HTTPCookieStorage.shared.cookies(for: url) ?? []
+        defer {
+            try? SessionVault.set(previousManual, host: host)
+            for cookie in HTTPCookieStorage.shared.cookies(for: url) ?? [] {
+                HTTPCookieStorage.shared.deleteCookie(cookie)
+            }
+            for cookie in previousCookies {
+                HTTPCookieStorage.shared.setCookie(cookie)
+            }
+        }
+        let guestCookie = try #require(HTTPCookie(properties: [
+            .domain: host, .path: "/", .name: "web_session", .value: "guest_cookie_val", .secure: true
+        ]))
+        let extraGuestCookie = try #require(HTTPCookie(properties: [
+            .domain: host, .path: "/", .name: "gid", .value: "guest_gid_val", .secure: true
+        ]))
+        HTTPCookieStorage.shared.setCookie(guestCookie)
+        HTTPCookieStorage.shared.setCookie(extraGuestCookie)
+        if (try? SessionVault.set("web_session=manual_keychain_val", host: host)) != nil {
+            var policy = DownloadPolicy()
+            policy.useWebSession = true
+            let downloader = XHSDownloader(policy: policy)
+            var request = URLRequest(url: url)
+            downloader.applySessionCookies(to: &request)
+            let header = try #require(request.value(forHTTPHeaderField: "Cookie"))
+            #expect(header.contains("web_session=manual_keychain_val"))
+            #expect(!header.contains("guest_cookie_val"))
+            #expect(header.contains("gid=guest_gid_val"))
+        }
+    }
+
+    @Test func resolveShortLinkRetries429AndPropagatesNetworkErrors() async throws {
+        ShortLinkFixtureProtocol.reset()
+        defer { ShortLinkFixtureProtocol.reset() }
+
+        let targetURL = "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b88?xsec_token=ok"
+        ShortLinkFixtureProtocol.setResponses([
+            .http(status: 429, responseURL: nil, headers: ["Retry-After": "0"]),
+            .http(status: 200, responseURL: URL(string: targetURL), headers: ["Content-Type": "text/html"])
+        ])
+        var policy = DownloadPolicy()
+        policy.requestInterval = 0
+        policy.retries = 2
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ShortLinkFixtureProtocol.self]
+        let downloader = XHSDownloader(session: URLSession(configuration: config), policy: policy)
+
+        let resolved = try await downloader.resolveShortLink(try #require(URL(string: "https://xhslink.com/a/retry429")))
+        #expect(resolved?.absoluteString == targetURL)
+        #expect(ShortLinkFixtureProtocol.requestCount == 2)
+
+        ShortLinkFixtureProtocol.reset()
+        ShortLinkFixtureProtocol.setResponses([.error(URLError(.notConnectedToInternet))])
+        var noRetryPolicy = DownloadPolicy()
+        noRetryPolicy.requestInterval = 0
+        noRetryPolicy.retries = 0
+        let offlineDownloader = XHSDownloader(session: URLSession(configuration: config), policy: noRetryPolicy)
+        await #expect(throws: URLError.self) {
+            _ = try await offlineDownloader.resolveShortLink(try #require(URL(string: "https://xhslink.com/a/offline")))
+        }
+
+        ShortLinkFixtureProtocol.reset()
+        ShortLinkFixtureProtocol.setResponses([.http(status: 503, responseURL: nil, headers: [:])])
+        await #expect(throws: XHSDownloaderError.self) {
+            _ = try await offlineDownloader.resolveShortLink(try #require(URL(string: "https://xhslink.com/a/server503")))
+        }
+    }
+
+    @Test func noteMediaReconcilerEnforcesBidirectionalUniquenessAndTier4Corroboration() {
+        let noteID = "673f8c2a000000001e034b30"
+        let baseDate = Date(timeIntervalSince1970: 1_785_000_000)
+
+        // Tier 1 bidirectional uniqueness: two candidates matching the same single slot must both be skipped.
+        let slotRecord = MediaAssetRecord(localIdentifier: "STALE-1", fileName: "shared_slot.heic", isVideo: false,
+                                          pixelWidth: 1080, pixelHeight: 1440, createdAt: baseDate)
+        let tier1Note = StoredNote(id: "note:\(noteID)", noteID: noteID,
+                                   canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)",
+                                   title: "T1", body: "B", metadata: NoteMetadata(), mediaAssets: [slotRecord])
+        let tier1Candidates = [
+            OrphanPhotoCandidate(localIdentifier: "PH-A", originalFilename: "shared_slot.heic", pixelWidth: 1080, pixelHeight: 1440, isVideo: false, isLive: false, creationDate: baseDate),
+            OrphanPhotoCandidate(localIdentifier: "PH-B", originalFilename: "shared_slot.jpg", pixelWidth: 1080, pixelHeight: 1440, isVideo: false, isLive: false, creationDate: baseDate)
+        ]
+        let tier1Result = NoteMediaReconciler.reconcile(
+            notes: [tier1Note],
+            candidates: tier1Candidates,
+            presentPhotoIDs: ["PH-A", "PH-B"],
+            hiddenMediaIDs: []
+        )
+        #expect(tier1Result.healedNoteIDs.isEmpty, "ambiguous 2-to-1 Tier 1 candidates must not bind greedily")
+
+        // Tier 3 bidirectional uniqueness: two candidates with same dimensions & timestamp matching 1 slot must be skipped.
+        let dimSlot = MediaAssetRecord(localIdentifier: "STALE-DIM", fileName: "different_name.heic", isVideo: false,
+                                       pixelWidth: 1170, pixelHeight: 2532, createdAt: baseDate)
+        let tier3Note = StoredNote(id: "note:t3", noteID: nil, canonicalURL: "https://www.xiaohongshu.com/explore/t3",
+                                   title: "T3", body: "B", metadata: NoteMetadata(), mediaAssets: [dimSlot])
+        let tier3Candidates = [
+            OrphanPhotoCandidate(localIdentifier: "PH-D1", originalFilename: "IMG_1001.HEIC", pixelWidth: 1170, pixelHeight: 2532, isVideo: false, isLive: false, creationDate: baseDate.addingTimeInterval(2)),
+            OrphanPhotoCandidate(localIdentifier: "PH-D2", originalFilename: "IMG_1002.HEIC", pixelWidth: 1170, pixelHeight: 2532, isVideo: false, isLive: false, creationDate: baseDate.addingTimeInterval(4))
+        ]
+        let tier3Result = NoteMediaReconciler.reconcile(
+            notes: [tier3Note],
+            candidates: tier3Candidates,
+            presentPhotoIDs: ["PH-D1", "PH-D2"],
+            hiddenMediaIDs: []
+        )
+        #expect(tier3Result.healedNoteIDs.isEmpty, "ambiguous 2-to-1 Tier 3 candidates must not bind greedily")
+
+        // Tier 4 corroboration: long title prefix alone without publish token or nearby timestamp must NOT match.
+        let tier4Note = StoredNote(
+            id: "note:t4",
+            noteID: nil,
+            canonicalURL: "https://www.xiaohongshu.com/explore/t4",
+            title: "北海道冬季深度旅行攻略清单",
+            body: "正文",
+            metadata: NoteMetadata(userName: "作者", publishTime: "26-01-15", publishedAt: baseDate),
+            createdAt: baseDate,
+            mediaAssets: []
+        )
+        let uncorroborated = OrphanPhotoCandidate(
+            localIdentifier: "PH-T4-NO",
+            originalFilename: "北海道冬季深度旅行攻略清单_01.heic",
+            pixelWidth: 1080,
+            pixelHeight: 1440,
+            isVideo: false,
+            isLive: false,
+            creationDate: baseDate.addingTimeInterval(86_400)
+        )
+        let rejected = NoteMediaReconciler.reconcile(
+            notes: [tier4Note],
+            candidates: [uncorroborated],
+            presentPhotoIDs: ["PH-T4-NO"],
+            hiddenMediaIDs: []
+        )
+        #expect(rejected.healedNoteIDs.isEmpty, "Tier 4 must require publish-date or timestamp corroboration")
+
+        let corroborated = OrphanPhotoCandidate(
+            localIdentifier: "PH-T4-YES",
+            originalFilename: "北海道冬季深度旅行攻略清单_26-01-15_01.heic",
+            pixelWidth: 1080,
+            pixelHeight: 1440,
+            isVideo: false,
+            isLive: false,
+            creationDate: baseDate.addingTimeInterval(86_400)
+        )
+        let accepted = NoteMediaReconciler.reconcile(
+            notes: [tier4Note],
+            candidates: [corroborated],
+            presentPhotoIDs: ["PH-T4-YES"],
+            hiddenMediaIDs: []
+        )
+        #expect(accepted.healedNoteIDs == ["note:t4"])
+        #expect(accepted.notes.first?.mediaAssets.first?.localIdentifier == "PH-T4-YES")
+
+        // attach() rebinding an unresolved slot must refresh pixelWidth, pixelHeight, and fileName.
+        let rebindID = "673f8c2a000000001e034b31"
+        let staleEmpty = MediaAssetRecord(localIdentifier: "MISSING-OLD", fileName: "old_wrong_name.jpg", isVideo: false,
+                                          pixelWidth: 100, pixelHeight: 100)
+        let rebindNote = StoredNote(id: "note:\(rebindID)", noteID: rebindID,
+                                    canonicalURL: "https://www.xiaohongshu.com/explore/\(rebindID)",
+                                    title: "Rebind", body: "B", metadata: NoteMetadata(), mediaAssets: [staleEmpty])
+        let rebindCandidate = OrphanPhotoCandidate(
+            localIdentifier: "PH-REBOUND",
+            originalFilename: "\(rebindID)_01.heic",
+            pixelWidth: 1440,
+            pixelHeight: 1920,
+            isVideo: false,
+            isLive: true,
+            creationDate: baseDate
+        )
+        let rebound = NoteMediaReconciler.reconcile(
+            notes: [rebindNote],
+            candidates: [rebindCandidate],
+            presentPhotoIDs: ["PH-REBOUND"],
+            hiddenMediaIDs: []
+        )
+        let updatedAsset = rebound.notes.first?.mediaAssets.first
+        #expect(updatedAsset?.localIdentifier == "PH-REBOUND")
+        #expect(updatedAsset?.pixelWidth == 1440)
+        #expect(updatedAsset?.pixelHeight == 1920)
+        #expect(updatedAsset?.fileName == "\(rebindID)_01.heic")
+        #expect(updatedAsset?.isLive == true)
+    }
+
+    @Test func backgroundTransfersEarlyCancellationDrainBarrierAndCachePruning() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bg-safety-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [NeverFinishingProtocol.self]
+
+        // 1. Early cancellation before session ready must throw CancellationError promptly and never hang.
+        let deferredTransfers = BackgroundTransfers(configuration: config, root: root, initiallyReady: false, drainTimeout: 0.25)
+        defer { deferredTransfers.invalidateForTesting() }
+        let url = try #require(URL(string: "https://media.example/never-finishes.heic"))
+        let deferredDownload = Task {
+            try await deferredTransfers.download(URLRequest(url: url), identity: "cancel-deferred", progress: { _ in })
+        }
+        deferredDownload.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await deferredDownload.value
+        }
+        deferredTransfers.markReadyForTesting()
+
+        // 2. Pre-cancelled cancellation when already ready must also throw CancellationError promptly.
+        let readyTransfers = BackgroundTransfers(configuration: config, root: root, initiallyReady: true, drainTimeout: 0.25)
+        defer { readyTransfers.invalidateForTesting() }
+        let preCancelled = Task {
+            try await readyTransfers.download(URLRequest(url: url), identity: "cancel-ready", progress: { _ in })
+        }
+        preCancelled.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await preCancelled.value
+        }
+
+        // 3. Background drain barrier defers handoff completion until endBackgroundDrain, and times out safely.
+        let handoffFlag = ThreadSafeFlag()
+        let drainToken = readyTransfers.beginBackgroundDrain()
+        readyTransfers.handleBackgroundEvents { handoffFlag.set() }
+        readyTransfers.simulateBackgroundEventsFinishedForTesting()
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!handoffFlag.value, "handoff completion must wait while a background drain is active")
+        readyTransfers.endBackgroundDrain(drainToken)
+        let drainDeadline = Date().addingTimeInterval(2)
+        while !handoffFlag.value && Date() < drainDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(handoffFlag.value, "handoff completion must fire once drain ends")
+
+        // Bounded safety timeout if drain is never ended
+        let timeoutFlag = ThreadSafeFlag()
+        _ = readyTransfers.beginBackgroundDrain()
+        readyTransfers.handleBackgroundEvents { timeoutFlag.set() }
+        readyTransfers.simulateBackgroundEventsFinishedForTesting()
+        let timeoutDeadline = Date().addingTimeInterval(2)
+        while !timeoutFlag.value && Date() < timeoutDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(timeoutFlag.value, "bounded safety timeout must still invoke handoff completion")
+
+        // 4. cancelUnattachedTransfersAndWait(clearCache: true) deletes .resume/.download/.response for unattached keys only.
+        let orphanKey = BackgroundTransfers.transferKey(identity: "orphan", url: url)
+        let keptKey = BackgroundTransfers.transferKey(identity: "kept", url: url)
+        for ext in ["resume", "download", "response"] {
+            try Data("orphan".utf8).write(to: root.appendingPathComponent("\(orphanKey).\(ext)"))
+            try Data("kept".utf8).write(to: root.appendingPathComponent("\(keptKey).\(ext)"))
+        }
+        await readyTransfers.cancelUnattachedTransfersAndWait(preservingKeys: [keptKey], clearCache: true)
+        for ext in ["resume", "download", "response"] {
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(orphanKey).\(ext)").path))
+            #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("\(keptKey).\(ext)").path))
+        }
+    }
+
+    @Test func coordinatorContractsBackupUpgradeTransitiveRemapAndSharedProtection() async throws {
+        // 1. Transitive idRemap flattens multi-hop chains and breaks cycles cleanly.
+        let flattened = DownloadCoordinator.resolveTransitiveIDRemap([
+            "url:short": "url:canonical",
+            "url:canonical": "note:final123",
+            "cycleA": "cycleB",
+            "cycleB": "cycleA"
+        ])
+        #expect(flattened["url:short"] == "note:final123")
+        #expect(flattened["url:canonical"] == "note:final123")
+
+        // 2. Shared photo asset survives deleteNotes(..., deleteMedia: false) on another note.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = try #require(UserDefaults(suiteName: suite))
+
+        let sharedAsset = MediaAssetRecord(localIdentifier: "SHARED-PH-1", fileName: "shared.heic", isVideo: false)
+        let exclusiveAsset = MediaAssetRecord(localIdentifier: "ONLY-B-PH", fileName: "only_b.heic", isVideo: false)
+        let noteA = StoredNote(id: "note:673f8c2a000000001e034b40", noteID: "673f8c2a000000001e034b40",
+                               canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b40",
+                               title: "A", body: "Body A",
+                               metadata: NoteMetadata(userName: "同名作者"),
+                               mediaAssets: [sharedAsset])
+        let noteB = StoredNote(id: "note:673f8c2a000000001e034b41", noteID: "673f8c2a000000001e034b41",
+                               canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b41",
+                               title: "B", body: "Body B",
+                               metadata: NoteMetadata(userName: "同名作者"),
+                               mediaAssets: [sharedAsset, exclusiveAsset])
+        let noteURLOnly = StoredNote(id: "url:https://www.xiaohongshu.com/explore/673f8c2a000000001e034b42",
+                                     noteID: nil,
+                                     canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b42",
+                                     title: "旧链接笔记", body: "旧正文",
+                                     metadata: NoteMetadata(userName: "同名作者"))
+
+        let noteStore = NoteStore(fileURL: root.appendingPathComponent("notes.json"))
+        let taskStore = DownloadTaskStore(fileURL: root.appendingPathComponent("tasks.json"))
+        try await noteStore.save([noteA, noteB, noteURLOnly])
+
+        let photos = RecordingPhotos()
+        var policy = DownloadPolicy()
+        policy.namingEnabled = true
+        policy.namingTemplate = "{title}_{index_padded}"
+        policy.namingTimezone = "Asia/Tokyo"
+        policy.requestInterval = 0
+        policy.save(defaults: defaults)
+        let settings = AppSettings(defaults: defaults)
+        let coordinator = DownloadCoordinator(settings: settings, store: taskStore, noteStore: noteStore, photoLibrary: photos)
+        await coordinator.waitUntilLoaded()
+
+        // exportSettingsSnapshot honors settings.defaults rather than UserDefaults.standard
+        let snapshot = coordinator.exportSettingsSnapshot()
+        #expect(snapshot.namingEnabled == true)
+        #expect(snapshot.namingTemplate == "{title}_{index_padded}")
+        #expect(snapshot.namingTimeZone == "Asia/Tokyo")
+
+        // setLiked batch API
+        coordinator.setLiked([noteA.id, noteB.id], liked: true)
+        #expect(coordinator.likedNotes.contains(noteA.id) && coordinator.likedNotes.contains(noteB.id))
+        coordinator.setLiked([noteB.id], liked: false)
+        #expect(coordinator.likedNotes.contains(noteA.id) && !coordinator.likedNotes.contains(noteB.id))
+
+        // authorRemarks[oldName] preserved when another surviving note still uses oldName as authorKey
+        coordinator.setRemark("我的好友", for: "同名作者")
+        let payload = BrowserNotePayload(
+            note: [
+                "noteId": "673f8c2a000000001e034b40",
+                "title": "A",
+                "desc": "Body A",
+                "user": ["nickname": "同名作者", "userId": "uid_real_40"]
+            ],
+            comments: nil,
+            pageURL: try #require(URL(string: noteA.canonicalURL)),
+            noteID: "673f8c2a000000001e034b40"
+        )
+        #expect(coordinator.applyBrowserNoteMetadata(payload, toNoteKey: noteA.id))
+        #expect(coordinator.remark(for: "uid_real_40") == "我的好友")
+        #expect(coordinator.remark(for: "同名作者") == "我的好友", "remark for oldName must survive while other notes still use it")
+
+        // deleteNotes(..., deleteMedia: false) must protect shared assets from hiding/album removal
+        try await coordinator.deleteNotes([noteB.id], deleteMedia: false)
+        #expect(!coordinator.hiddenMediaIDs.contains("SHARED-PH-1"))
+        #expect(!photos.removedFromAlbum.contains("SHARED-PH-1"))
+        #expect(coordinator.hiddenMediaIDs.contains("ONLY-B-PH"))
+        #expect(photos.removedFromAlbum.contains("ONLY-B-PH"))
+
+        // applyBackup matches url: -> note: via matchingNoteIndex, merges bookmarkedNotes into likedNotes,
+        // restores hiddenMediaIDs & sortOrder, and reports split summary counts
+        let upgradedNote = StoredNote(
+            id: "note:673f8c2a000000001e034b42",
+            noteID: "673f8c2a000000001e034b42",
+            canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b42",
+            title: "升级标题",
+            body: "升级正文",
+            metadata: NoteMetadata(userName: "作者42")
+        )
+        let brandNewNote = StoredNote(
+            id: "note:673f8c2a000000001e034b43",
+            noteID: "673f8c2a000000001e034b43",
+            canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b43",
+            title: "全新备份笔记",
+            body: "正文",
+            metadata: NoteMetadata()
+        )
+        let backupDoc = BackupDocument(
+            notes: [upgradedNote, brandNewNote],
+            bookmarkedNotes: [brandNewNote.id],
+            hiddenMediaIDs: ["RESTORED-HIDDEN-1"],
+            sortOrder: NoteSortOrder.publishedNewest.rawValue
+        )
+        let importSummary = try await coordinator.applyBackup(backupDoc)
+        #expect(importSummary.notesMerged == 1)
+        #expect(importSummary.notesAdded == 1)
+        #expect(importSummary.tasksAdded == 0)
+        #expect(coordinator.notes.filter { $0.noteID == "673f8c2a000000001e034b42" }.count == 1)
+        #expect(coordinator.note(forKey: "note:673f8c2a000000001e034b42")?.title == "升级标题")
+        #expect(coordinator.likedNotes.contains(brandNewNote.id), "legacy bookmarkedNotes must fold into likedNotes")
+        #expect(coordinator.hiddenMediaIDs.contains("RESTORED-HIDDEN-1"))
+        #expect(defaults.string(forKey: "library.sortOrder") == NoteSortOrder.publishedNewest.rawValue)
+
+        // suspendSelection leaves task in .waitingForUser without cancelling
+        let waitingMedia = RemoteMedia(
+            stableID: "wait:image:0",
+            url: try #require(URL(string: "https://media.example/wait.png")),
+            type: .image,
+            fileBaseName: "wait_01",
+            originalURLString: "https://media.example/wait.png"
+        )
+        var waitingTask = DownloadTaskRecord(
+            sourceText: "",
+            normalizedURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b44",
+            status: .waitingForUser
+        )
+        waitingTask.resolvedNote = ResolvedNote(
+            noteID: "673f8c2a000000001e034b44",
+            canonicalURL: try #require(URL(string: waitingTask.normalizedURL)),
+            title: "等待选择",
+            body: "",
+            metadata: NoteMetadata(),
+            media: [waitingMedia]
+        )
+        try await taskStore.save([waitingTask])
+        let waitingCoord = DownloadCoordinator(settings: settings, store: taskStore, noteStore: noteStore, photoLibrary: photos)
+        await waitingCoord.waitUntilLoaded()
+        waitingCoord.showSelection(taskID: waitingTask.id)
+        #expect(waitingCoord.selectionState?.taskID == waitingTask.id)
+        waitingCoord.suspendSelection(taskID: waitingTask.id)
+        #expect(waitingCoord.selectionState == nil)
+        #expect(waitingCoord.tasks.first(where: { $0.id == waitingTask.id })?.status == .waitingForUser)
+
+        // retryTaskWithBrowserPayload updates existing failed task in place without creating duplicates
+        let failedTask = DownloadTaskRecord(
+            sourceText: "",
+            normalizedURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b45",
+            status: .failed,
+            errorMessage: "HTTP 403"
+        )
+        let browserConfig = URLSessionConfiguration.ephemeral
+        browserConfig.protocolClasses = [NeverFinishingProtocol.self]
+        try await taskStore.save([failedTask])
+        let retryCoord = DownloadCoordinator(
+            settings: settings,
+            store: taskStore,
+            noteStore: noteStore,
+            downloader: XHSDownloader(session: URLSession(configuration: browserConfig), policy: policy),
+            photoLibrary: photos
+        )
+        await retryCoord.waitUntilLoaded()
+        let retryPayload = BrowserNotePayload(
+            note: [
+                "noteId": "673f8c2a000000001e034b45",
+                "title": "浏览器抓取标题",
+                "desc": "浏览器抓取正文",
+                "user": ["nickname": "抓取作者", "userId": "uid_45"]
+            ],
+            comments: nil,
+            pageURL: try #require(URL(string: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b45?xsec_token=live")),
+            noteID: "673f8c2a000000001e034b45"
+        )
+        retryCoord.retryTaskWithBrowserPayload(retryPayload, taskID: failedTask.id)
+        #expect(retryCoord.tasks.count == 1, "browser retry must update the existing task in place")
+        #expect(retryCoord.tasks.first?.id == failedTask.id)
+        #expect(retryCoord.tasks.first?.title == "浏览器抓取标题")
+        #expect(retryCoord.tasks.first?.resolvedNote?.noteID == "673f8c2a000000001e034b45")
+        retryCoord.stop(taskID: failedTask.id, feedback: false)
+        await retryCoord.flushPersistence()
+
+        // deleteTask clears focusedTask when matching
+        waitingCoord.focusedTask = TaskFocus(id: waitingTask.id)
+        await waitingCoord.deleteTask(taskID: waitingTask.id, deletePhotos: false)
+        #expect(waitingCoord.focusedTask == nil)
+    }
+}
+
+private final class ThreadSafeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = false
+    var value: Bool { lock.withLock { _value } }
+    func set() { lock.withLock { _value = true } }
+}
+
+private final class ShortLinkFixtureProtocol: URLProtocol, @unchecked Sendable {
+    enum Step: Sendable {
+        case http(status: Int, responseURL: URL?, headers: [String: String])
+        case error(Error)
+    }
+    private static let lock = NSLock()
+    private static var queue: [Step] = []
+    private static var count = 0
+
+    static var requestCount: Int { lock.withLock { count } }
+    static func reset() {
+        lock.withLock {
+            queue = []
+            count = 0
+        }
+    }
+    static func setResponses(_ steps: [Step]) {
+        lock.withLock {
+            queue = steps
+            count = 0
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let step: Step? = Self.lock.withLock {
+            Self.count += 1
+            return Self.queue.isEmpty ? nil : Self.queue.removeFirst()
+        }
+        switch step {
+        case .http(let status, let responseURL, let headers):
+            let response = HTTPURLResponse(url: responseURL ?? url, statusCode: status, httpVersion: nil, headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data())
+            client?.urlProtocolDidFinishLoading(self)
+        case .error(let error):
+            client?.urlProtocol(self, didFailWithError: error)
+        case .none:
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private final class NeverFinishingProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {}
+    override func stopLoading() {}
 }
 
 private final class FlakyLivePhotos: PhotoLibraryServing, @unchecked Sendable {

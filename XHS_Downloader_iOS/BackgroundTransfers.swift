@@ -21,17 +21,22 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
 
     private let events = DispatchQueue(label: "xhs.background-transfers")
     private let root: URL
+    private let drainTimeout: TimeInterval
     private var session: URLSession!
     private var tasks: [String: URLSessionDownloadTask] = [:]
     private var completedTaskIDs = Set<Int>()
     private var waiting: [String: Waiting] = [:]
-    private var deferredTokens = Set<UUID>()
+    private var deferredWaiters: [UUID: CheckedContinuation<(URL, URLResponse), Error>] = [:]
     private var cancelled = Set<UUID>()
+    private var purgedKeys = Set<String>()
     private var ready = false
     private var deferred: [() -> Void] = []
     private var lastProgress: [String: (Date, Int64)] = [:]
     private var handoffCompletions: [() -> Void] = []
     private var backgroundEventsFinished = false
+    private var activeDrains = Set<UUID>()
+    private var pendingFinishEvents = false
+    private var drainTimeoutWork: DispatchWorkItem?
     private var fileErrors: [String: Error] = [:]
 
     private override init() {
@@ -42,6 +47,7 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
         values.isExcludedFromBackup = true
         try? directory.setResourceValues(values)
         root = directory
+        drainTimeout = 20
         super.init()
         let configuration = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
         if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: ImportInbox.groupIdentifier) != nil {
@@ -68,6 +74,38 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
                 self.deferred.removeAll()
                 work.forEach { $0() }
             }
+        }
+    }
+
+    /// Isolated initializer for unit tests so cancellation, cache pruning, and
+    /// background drain barriers can be verified with a real delegate-wired
+    /// ephemeral `URLSession` without touching the shared background session.
+    internal init(configuration: URLSessionConfiguration, root: URL, initiallyReady: Bool = true, drainTimeout: TimeInterval = 20) {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        self.root = root
+        self.drainTimeout = drainTimeout
+        self.ready = initiallyReady
+        super.init()
+        let delegateQueue = OperationQueue()
+        delegateQueue.maxConcurrentOperationCount = 1
+        delegateQueue.underlyingQueue = events
+        self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+    }
+
+    internal func invalidateForTesting() {
+        session.invalidateAndCancel()
+    }
+
+    internal func simulateBackgroundEventsFinishedForTesting() {
+        urlSessionDidFinishEvents(forBackgroundURLSession: session)
+    }
+
+    internal func markReadyForTesting() {
+        events.async {
+            self.ready = true
+            let work = self.deferred
+            self.deferred.removeAll()
+            work.forEach { $0() }
         }
     }
 
@@ -105,24 +143,89 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
     /// while leaving transfers in `preservingKeys` untouched so resumed tasks
     /// can reattach to them.
     func cancelUnattachedTransfers(preservingKeys: Set<String> = [], clearCache: Bool = false) {
+        performCancelUnattachedTransfers(preservingKeys: preservingKeys, clearCache: clearCache, completion: nil)
+    }
+
+    /// Async variant used when callers (such as storage cleanup) need disk
+    /// pruning to finish before refreshing reported usage.
+    func cancelUnattachedTransfersAndWait(preservingKeys: Set<String> = [], clearCache: Bool = false) async {
+        await withCheckedContinuation { continuation in
+            performCancelUnattachedTransfers(preservingKeys: preservingKeys, clearCache: clearCache) {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func performCancelUnattachedTransfers(
+        preservingKeys: Set<String>,
+        clearCache: Bool,
+        completion: (@Sendable () -> Void)?
+    ) {
         events.async {
             let run = {
                 for (key, task) in self.tasks where self.waiting[key] == nil && !preservingKeys.contains(key) {
+                    if clearCache {
+                        self.purgedKeys.insert(key)
+                        self.removeArtifacts(forKey: key)
+                    }
                     task.cancel()
                     self.tasks[key] = nil
                     self.lastProgress[key] = nil
-                    if clearCache { self.removeArtifacts(forKey: key) }
                 }
                 if clearCache {
                     let activeKeys = Set(self.waiting.keys).union(preservingKeys)
                     let files = (try? FileManager.default.contentsOfDirectory(at: self.root, includingPropertiesForKeys: nil)) ?? []
                     for file in files {
                         let key = file.deletingPathExtension().lastPathComponent
-                        if !activeKeys.contains(key) { try? FileManager.default.removeItem(at: file) }
+                        if !activeKeys.contains(key) {
+                            self.removeArtifacts(forKey: key)
+                            try? FileManager.default.removeItem(at: file)
+                        }
                     }
                 }
+                completion?()
             }
             if self.ready { run() } else { self.deferred.append(run) }
+        }
+    }
+
+    /// Returns whether resume data exists on disk for the given transfer slot + URL.
+    func hasResumeData(identity: String, url: URL?) -> Bool {
+        let key = Self.transferKey(identity: identity, url: url)
+        return FileManager.default.fileExists(atPath: path(key, "resume").path)
+    }
+
+    /// Removes cached `.download`, `.response`, and `.resume` files for one
+    /// transfer slot + URL (for example before retrying a stale resume fresh).
+    func clearArtifacts(identity: String, url: URL?) {
+        let key = Self.transferKey(identity: identity, url: url)
+        events.async {
+            self.removeArtifacts(forKey: key)
+        }
+    }
+
+    /// Holds back `urlSessionDidFinishEvents` completion callbacks while the
+    /// app finishes validating/saving downloaded files to Photos/Files and
+    /// flushing persistence, bounded by `drainTimeout` (~20s).
+    @discardableResult
+    func beginBackgroundDrain() -> UUID {
+        let token = UUID()
+        events.async {
+            self.activeDrains.insert(token)
+        }
+        return token
+    }
+
+    func endBackgroundDrain(_ token: UUID? = nil) {
+        events.async {
+            if let token {
+                self.activeDrains.remove(token)
+            } else if let first = self.activeDrains.first {
+                self.activeDrains.remove(first)
+            }
+            if self.activeDrains.isEmpty && self.pendingFinishEvents {
+                self.flushHandoffCompletionsLocked()
+            }
         }
     }
 
@@ -137,33 +240,43 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
     }
 
     func download(_ request: URLRequest, identity: String,
+                  useResumeData: Bool = true,
                   progress: @escaping @Sendable (Progress) -> Void) async throws -> (URL, URLResponse) {
         let key = Self.transferKey(identity: identity, url: request.url)
         let token = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 events.async {
-                    let begin = {
-                        self.deferredTokens.remove(token)
+                    if self.cancelled.remove(token) != nil {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let begin: (CheckedContinuation<(URL, URLResponse), Error>) -> Void = { cont in
                         if self.cancelled.remove(token) != nil {
-                            continuation.resume(throwing: CancellationError())
+                            cont.resume(throwing: CancellationError())
                             return
                         }
+                        self.purgedKeys.remove(key)
                         let file = self.path(key, "download")
-                        if FileManager.default.fileExists(atPath: file.path),
+                        if useResumeData,
+                           FileManager.default.fileExists(atPath: file.path),
                            let data = try? Data(contentsOf: self.path(key, "response")),
                            let response = try? JSONDecoder().decode(Response.self, from: data),
                            (200...299).contains(response.status),
                            let value = response.value {
-                            continuation.resume(returning: (file, value))
+                            cont.resume(returning: (file, value))
                             return
+                        }
+                        if !useResumeData {
+                            self.removeArtifacts(forKey: key)
                         }
                         guard self.waiting[key] == nil else {
-                            continuation.resume(throwing: URLError(.cannotLoadFromNetwork))
+                            cont.resume(throwing: URLError(.cannotLoadFromNetwork))
                             return
                         }
-                        self.waiting[key] = Waiting(token: token, continuation: continuation, progress: progress)
-                        if let existing = self.tasks[key],
+                        self.waiting[key] = Waiting(token: token, continuation: cont, progress: progress)
+                        if useResumeData,
+                           let existing = self.tasks[key],
                            !self.completedTaskIDs.contains(existing.taskIdentifier),
                            existing.state == .running || existing.state == .suspended {
                             existing.resume()
@@ -171,7 +284,7 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
                         }
                         self.tasks[key] = nil
                         let task: URLSessionDownloadTask
-                        if let resumeData = try? Data(contentsOf: self.path(key, "resume")) {
+                        if useResumeData, let resumeData = try? Data(contentsOf: self.path(key, "resume")) {
                             task = self.session.downloadTask(withResumeData: resumeData)
                             try? FileManager.default.removeItem(at: self.path(key, "resume"))
                         } else { task = self.session.downloadTask(with: request) }
@@ -180,20 +293,29 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
                         task.resume()
                     }
                     if self.ready {
-                        begin()
+                        begin(continuation)
                     } else {
-                        self.deferredTokens.insert(token)
-                        self.deferred.append(begin)
+                        self.deferredWaiters[token] = continuation
+                        self.deferred.append {
+                            guard let cont = self.deferredWaiters.removeValue(forKey: token) else { return }
+                            begin(cont)
+                        }
                     }
                 }
             }
         } onCancel: {
             self.events.async {
-                if self.deferredTokens.contains(token) {
+                if let deferredContinuation = self.deferredWaiters.removeValue(forKey: token) {
+                    deferredContinuation.resume(throwing: CancellationError())
+                    return
+                }
+                guard let item = self.waiting[key], item.token == token else {
+                    // Always record cancellation when this token is not yet
+                    // attached in `waiting`, so an early cancellation arriving
+                    // before `events.async` runs is never dropped.
                     self.cancelled.insert(token)
                     return
                 }
-                guard let item = self.waiting[key], item.token == token else { return }
                 guard let task = self.tasks[key],
                       !self.completedTaskIDs.contains(task.taskIdentifier),
                       task.state == .running || task.state == .suspended else {
@@ -243,13 +365,16 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         completedTaskIDs.insert(task.taskIdentifier)
         guard let key = task.taskDescription else { return }
+        let wasPurged = purgedKeys.remove(key) != nil
         let item = waiting.removeValue(forKey: key)
         if tasks[key]?.taskIdentifier == task.taskIdentifier {
             tasks[key] = nil
         }
         lastProgress[key] = nil
         if let error {
-            if let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
+            if wasPurged {
+                removeArtifacts(forKey: key)
+            } else if let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
                 try? data.write(to: path(key, "resume"), options: .atomic)
             }
             fileErrors[key] = nil
@@ -282,10 +407,38 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecke
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        events.async {
+            if self.activeDrains.isEmpty {
+                self.flushHandoffCompletionsLocked()
+            } else {
+                self.pendingFinishEvents = true
+                self.scheduleDrainTimeoutLocked()
+            }
+        }
+    }
+
+    private func scheduleDrainTimeoutLocked() {
+        guard drainTimeoutWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.drainTimeoutWork = nil
+            guard self.pendingFinishEvents else { return }
+            self.flushHandoffCompletionsLocked()
+        }
+        drainTimeoutWork = work
+        events.asyncAfter(deadline: .now() + drainTimeout, execute: work)
+    }
+
+    private func flushHandoffCompletionsLocked() {
+        drainTimeoutWork?.cancel()
+        drainTimeoutWork = nil
+        pendingFinishEvents = false
         let completions = handoffCompletions
         handoffCompletions.removeAll()
         backgroundEventsFinished = completions.isEmpty
-        DispatchQueue.main.async { completions.forEach { $0() } }
+        if !completions.isEmpty {
+            DispatchQueue.main.async { completions.forEach { $0() } }
+        }
     }
 
     private func removeArtifacts(forKey key: String) {

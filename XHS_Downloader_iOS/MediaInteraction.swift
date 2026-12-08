@@ -16,7 +16,7 @@ struct MediaViewerSelection: Identifiable {
 /// 9:16, long comics) keep full retina width on 3x feed cards and remain
 /// visually indistinguishable during hero zoom into the full-width reader.
 enum MediaThumbnailSizing {
-    static let defaultMinDisplayWidth: CGFloat = 1080
+    static let defaultMinDisplayWidth: CGFloat = 768
     static let defaultMaxLongEdge: CGFloat = 2160
 
     static func targetSize(
@@ -70,10 +70,30 @@ enum MediaThumbnailSizing {
     }
 
     static func isHighDynamicRange(_ image: UIImage) -> Bool {
+        if image.isHighDynamicRange { return true }
         guard let cg = image.cgImage else { return false }
         if cg.bitsPerComponent > 8 { return true }
-        if let space = cg.colorSpace, CGColorSpaceUsesITUR_2100TF(space) { return true }
+        if #available(iOS 18.0, *), cg.contentHeadroom > 1.0 { return true }
+        if let space = cg.colorSpace,
+           CGColorSpaceUsesITUR_2100TF(space) || CGColorSpaceUsesExtendedRange(space) {
+            return true
+        }
         return false
+    }
+}
+
+private extension UIImage.Orientation {
+    init(cgOrientation: CGImagePropertyOrientation) {
+        switch cgOrientation {
+        case .up: self = .up
+        case .upMirrored: self = .upMirrored
+        case .down: self = .down
+        case .downMirrored: self = .downMirrored
+        case .left: self = .left
+        case .leftMirrored: self = .leftMirrored
+        case .right: self = .right
+        case .rightMirrored: self = .rightMirrored
+        }
     }
 }
 
@@ -99,14 +119,40 @@ actor MediaDiskThumbnailCache {
     func image(for id: String) -> UIImage? {
         let url = fileURL(for: id)
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceShouldCache: true,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
         let decoded: UIImage?
-        if let source = CGImageSourceCreateWithData(data as CFData, nil),
-           let cg = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) {
-            decoded = UIImage(cgImage: cg)
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pixelWidth = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
+            let pixelHeight = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
+            let maxEdge = max(pixelWidth, pixelHeight)
+            let orientationRaw = props?[kCGImagePropertyOrientation] as? UInt32
+            if let orientationRaw, orientationRaw != CGImagePropertyOrientation.up.rawValue, maxEdge > 0 {
+                let thumbOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCache: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxEdge
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                    decoded = UIImage(cgImage: cg)
+                } else if let cg = CGImageSourceCreateImageAtIndex(source, 0, [
+                    kCGImageSourceShouldCache: true,
+                    kCGImageSourceShouldCacheImmediately: true
+                ] as CFDictionary) {
+                    let cgOrientation = CGImagePropertyOrientation(rawValue: orientationRaw) ?? .up
+                    decoded = UIImage(cgImage: cg, scale: 1, orientation: UIImage.Orientation(cgOrientation: cgOrientation))
+                } else {
+                    decoded = nil
+                }
+            } else if let cg = CGImageSourceCreateImageAtIndex(source, 0, [
+                kCGImageSourceShouldCache: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary) {
+                decoded = UIImage(cgImage: cg)
+            } else {
+                decoded = nil
+            }
         } else {
             decoded = UIImage(data: data)?.preparingForDisplay()
         }
@@ -115,12 +161,16 @@ actor MediaDiskThumbnailCache {
         return decoded
     }
 
-    func store(_ image: UIImage, for id: String) {
+    func store(_ image: UIImage, for id: String, isHDR: Bool = false) {
         guard !id.isEmpty,
               image.size.width > 0,
               image.size.height > 0,
-              !MediaThumbnailSizing.isHighDynamicRange(image),
-              let data = image.jpegData(compressionQuality: 0.88) else {
+              !isHDR,
+              !MediaThumbnailSizing.isHighDynamicRange(image) else {
+            return
+        }
+        let upright = Self.normalizedUpImage(image)
+        guard let data = upright.jpegData(compressionQuality: 0.88) else {
             return
         }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -130,6 +180,17 @@ actor MediaDiskThumbnailCache {
         if writesSincePrune >= 20 {
             writesSincePrune = 0
             pruneIfNeeded()
+        }
+    }
+
+    private nonisolated static func normalizedUpImage(_ image: UIImage) -> UIImage {
+        guard image.imageOrientation != .up else { return image }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
         }
     }
 
@@ -189,9 +250,31 @@ final class MediaThumbnailCache {
     static let shared = MediaThumbnailCache()
     private let images = NSCache<NSString, UIImage>()
 
+    private final class InFlightLoad {
+        let token: UUID
+        let isNetworkAccessAllowed: Bool
+        let task: Task<UIImage?, Never>
+        var waiters = Set<UUID>()
+
+        init(token: UUID, isNetworkAccessAllowed: Bool, task: Task<UIImage?, Never>) {
+            self.token = token
+            self.isNetworkAccessAllowed = isNetworkAccessAllowed
+            self.task = task
+        }
+    }
+
+    private struct DecodedThumbnail: Sendable {
+        let displayImage: UIImage
+        let rawImage: UIImage?
+        let isHDR: Bool
+        let fromDisk: Bool
+    }
+
+    private var inFlightLoads: [String: InFlightLoad] = [:]
+
     init() {
-        images.countLimit = 120
-        images.totalCostLimit = 96 * 1024 * 1024
+        images.countLimit = 140
+        images.totalCostLimit = 120 * 1024 * 1024
     }
 
     func image(for id: String) -> UIImage? {
@@ -205,14 +288,178 @@ final class MediaThumbnailCache {
         images.setObject(image, forKey: id as NSString, cost: max(0, cost))
     }
 
+    /// Deduplicated off-main thumbnail pipeline: RAM -> Disk -> ArchiveMediaLoader
+    /// or PHImageManager with `byPreparingForDisplay()`, inserting into RAM & Disk.
+    func loadThumbnail(
+        for id: String,
+        targetWidth: CGFloat = MediaThumbnailSizing.defaultMinDisplayWidth,
+        isNetworkAccessAllowed: Bool = true
+    ) async -> UIImage? {
+        guard !id.isEmpty, !id.hasPrefix("text:"), !Task.isCancelled else { return nil }
+        if self === Self.shared, let preview = MediaPreviewImages.shared.image(for: id) {
+            return preview
+        }
+        if let cached = image(for: id) {
+            return cached
+        }
+
+        if let existing = inFlightLoads[id] {
+            let waiterID = UUID()
+            existing.waiters.insert(waiterID)
+            let joined = await awaitLoad(existing, for: id, waiterID: waiterID)
+            if let joined { return joined }
+            guard !Task.isCancelled else { return nil }
+            // If we joined a local-only prewarm that missed an iCloud asset,
+            // fall through and perform a single network-enabled load.
+            guard !existing.isNetworkAccessAllowed && isNetworkAccessAllowed else { return nil }
+            if let cached = image(for: id) { return cached }
+            if let active = inFlightLoads[id] {
+                let retryWaiter = UUID()
+                active.waiters.insert(retryWaiter)
+                return await awaitLoad(active, for: id, waiterID: retryWaiter)
+            }
+        }
+
+        let token = UUID()
+        let waiterID = UUID()
+        let task = Task<UIImage?, Never>(priority: .userInitiated) { [weak self] in
+            let decoded = await Self.decodeThumbnailOffMain(
+                id: id,
+                targetWidth: targetWidth,
+                isNetworkAccessAllowed: isNetworkAccessAllowed
+            )
+            guard let self else { return decoded?.displayImage }
+            let stillActive = self.inFlightLoads[id]?.token == token
+            if stillActive {
+                self.inFlightLoads.removeValue(forKey: id)
+            }
+            guard !Task.isCancelled, stillActive, let decoded else { return nil }
+            self.insert(decoded.displayImage, for: id)
+            if !decoded.fromDisk, let raw = decoded.rawImage {
+                let isHDR = decoded.isHDR
+                Task(priority: .utility) {
+                    await MediaDiskThumbnailCache.shared.store(raw, for: id, isHDR: isHDR)
+                }
+            }
+            return decoded.displayImage
+        }
+        let entry = InFlightLoad(token: token, isNetworkAccessAllowed: isNetworkAccessAllowed, task: task)
+        entry.waiters.insert(waiterID)
+        inFlightLoads[id] = entry
+        return await awaitLoad(entry, for: id, waiterID: waiterID)
+    }
+
+    private func awaitLoad(_ entry: InFlightLoad, for id: String, waiterID: UUID) async -> UIImage? {
+        let task = entry.task
+        let entryToken = entry.token
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let current = self.inFlightLoads[id],
+                      current.token == entryToken else { return }
+                current.waiters.remove(waiterID)
+                if current.waiters.isEmpty {
+                    self.inFlightLoads.removeValue(forKey: id)
+                    current.task.cancel()
+                }
+            }
+        }
+        if let current = inFlightLoads[id], current.token == entryToken {
+            current.waiters.remove(waiterID)
+        }
+        return Task.isCancelled ? nil : result
+    }
+
+    private nonisolated static func decodeThumbnailOffMain(
+        id: String,
+        targetWidth: CGFloat,
+        isNetworkAccessAllowed: Bool
+    ) async -> DecodedThumbnail? {
+        if let disk = await MediaDiskThumbnailCache.shared.image(for: id) {
+            return DecodedThumbnail(displayImage: disk, rawImage: nil, isHDR: false, fromDisk: true)
+        }
+        guard !Task.isCancelled else { return nil }
+
+        if id.hasPrefix("file:") {
+            guard let raw = try? await ArchiveMediaLoader.shared.image(identifier: id, thumbnail: true),
+                  !Task.isCancelled else {
+                return nil
+            }
+            let isHDR = MediaThumbnailSizing.isHighDynamicRange(raw)
+            let prepared = await raw.byPreparingForDisplay() ?? raw
+            return DecodedThumbnail(displayImage: prepared, rawImage: raw, isHDR: isHDR, fromDisk: false)
+        }
+
+        let detached = Task.detached(priority: .userInitiated) { () -> DecodedThumbnail? in
+            guard !Task.isCancelled else { return nil }
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard status == .authorized || status == .limited,
+                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
+                return nil
+            }
+            let targetSize = MediaThumbnailSizing.targetSize(
+                pixelWidth: asset.pixelWidth,
+                pixelHeight: asset.pixelHeight,
+                minDisplayWidth: targetWidth
+            )
+            let assetIsHDR = asset.mediaSubtypes.contains(.photoHDR)
+            let box = FullResPreloadRequestBox()
+            let raw = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    box.start(continuation: continuation) {
+                        let options = PHImageRequestOptions()
+                        options.deliveryMode = .highQualityFormat
+                        options.resizeMode = .exact
+                        options.preferHDR = true
+                        options.isNetworkAccessAllowed = isNetworkAccessAllowed
+                        return PHImageManager.default().requestImage(
+                            for: asset,
+                            targetSize: targetSize,
+                            contentMode: .aspectFit,
+                            options: options
+                        ) { image, info in
+                            let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
+                            let cancelled = info?[PHImageCancelledKey] as? Bool == true
+                            if cancelled {
+                                box.finish(with: nil)
+                                return
+                            }
+                            if degraded { return }
+                            box.finish(with: image)
+                        }
+                    }
+                }
+            } onCancel: {
+                box.cancel()
+            }
+            guard let raw, !Task.isCancelled else { return nil }
+            let isHDR = assetIsHDR || MediaThumbnailSizing.isHighDynamicRange(raw)
+            let prepared = await raw.byPreparingForDisplay() ?? raw
+            return DecodedThumbnail(displayImage: prepared, rawImage: raw, isHDR: isHDR, fromDisk: false)
+        }
+
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+    }
+
     func remove(identifiers: [String]) {
-        identifiers.forEach { images.removeObject(forKey: $0 as NSString) }
+        for id in identifiers {
+            inFlightLoads.removeValue(forKey: id)?.task.cancel()
+            images.removeObject(forKey: id as NSString)
+        }
         Task(priority: .utility) {
             await MediaDiskThumbnailCache.shared.remove(identifiers: identifiers)
         }
     }
 
     func removeAll() {
+        inFlightLoads.values.forEach { $0.task.cancel() }
+        inFlightLoads.removeAll()
         images.removeAllObjects()
         Task(priority: .utility) {
             await MediaDiskThumbnailCache.shared.removeAll()
@@ -295,7 +542,23 @@ private final class FullResPreloadRequestBox: @unchecked Sendable {
 final class MediaPreviewImages {
     static let shared = MediaPreviewImages()
     private let images = NSCache<NSString, UIImage>()
-    private var inFlightPreloads: [String: Task<Void, Never>] = [:]
+
+    private final class InFlightLoad {
+        let token: UUID
+        let isNetworkAccessAllowed: Bool
+        let isPreload: Bool
+        let task: Task<UIImage?, Never>
+        var waiters = Set<UUID>()
+
+        init(token: UUID, isNetworkAccessAllowed: Bool, isPreload: Bool, task: Task<UIImage?, Never>) {
+            self.token = token
+            self.isNetworkAccessAllowed = isNetworkAccessAllowed
+            self.isPreload = isPreload
+            self.task = task
+        }
+    }
+
+    private var inFlightLoads: [String: InFlightLoad] = [:]
 
     init() {
         images.totalCostLimit = 96 * 1024 * 1024
@@ -306,14 +569,14 @@ final class MediaPreviewImages {
 
     func remove(identifiers: [String]) {
         identifiers.forEach {
-            inFlightPreloads.removeValue(forKey: $0)?.cancel()
+            inFlightLoads.removeValue(forKey: $0)?.task.cancel()
             images.removeObject(forKey: $0 as NSString)
         }
     }
 
     func removeAll() {
-        inFlightPreloads.values.forEach { $0.cancel() }
-        inFlightPreloads.removeAll()
+        inFlightLoads.values.forEach { $0.task.cancel() }
+        inFlightLoads.removeAll()
         images.removeAllObjects()
     }
 
@@ -332,58 +595,145 @@ final class MediaPreviewImages {
     /// in sharpness after landing.
     func preload(identifiers: [String]) {
         for id in identifiers where !id.isEmpty && !id.hasPrefix("text:") {
-            guard image(for: id) == nil, inFlightPreloads[id] == nil else { continue }
-            inFlightPreloads[id] = Task(priority: .userInitiated) { [weak self] in
-                defer { self?.inFlightPreloads.removeValue(forKey: id) }
-                let loaded = await Self.decodeFullResolution(identifier: id)
-                guard !Task.isCancelled, let loaded else { return }
-                self?.insert(loaded, for: id)
+            guard image(for: id) == nil, inFlightLoads[id] == nil else { continue }
+            let token = UUID()
+            let task = Task<UIImage?, Never>(priority: .userInitiated) { [weak self] in
+                let loaded = await Self.decodeFullResolution(identifier: id, isNetworkAccessAllowed: false)
+                guard let self else { return loaded }
+                let stillActive = self.inFlightLoads[id]?.token == token
+                if stillActive {
+                    self.inFlightLoads.removeValue(forKey: id)
+                }
+                guard !Task.isCancelled, stillActive, let loaded else { return nil }
+                self.insert(loaded, for: id)
+                return loaded
             }
+            inFlightLoads[id] = InFlightLoad(token: token, isNetworkAccessAllowed: false, isPreload: true, task: task)
         }
     }
 
-    private nonisolated static func decodeFullResolution(identifier: String) async -> UIImage? {
+    /// Deduplicated off-main full-resolution loader joining any in-flight
+    /// `preload(identifiers:)` task so opening and reader upgrade never decode
+    /// the same full-res image twice.
+    func fullResolutionImage(for id: String, isNetworkAccessAllowed: Bool = true) async -> UIImage? {
+        guard !id.isEmpty, !id.hasPrefix("text:"), !Task.isCancelled else { return nil }
+        if let cached = image(for: id) {
+            return cached
+        }
+
+        if let existing = inFlightLoads[id] {
+            let waiterID = UUID()
+            existing.waiters.insert(waiterID)
+            let joined = await awaitLoad(existing, for: id, waiterID: waiterID)
+            if let joined { return joined }
+            guard !Task.isCancelled else { return nil }
+            guard !existing.isNetworkAccessAllowed && isNetworkAccessAllowed else { return nil }
+            if let cached = image(for: id) { return cached }
+            if let active = inFlightLoads[id] {
+                let retryWaiter = UUID()
+                active.waiters.insert(retryWaiter)
+                return await awaitLoad(active, for: id, waiterID: retryWaiter)
+            }
+        }
+
+        let token = UUID()
+        let waiterID = UUID()
+        let task = Task<UIImage?, Never>(priority: .userInitiated) { [weak self] in
+            let loaded = await Self.decodeFullResolution(identifier: id, isNetworkAccessAllowed: isNetworkAccessAllowed)
+            guard let self else { return loaded }
+            let stillActive = self.inFlightLoads[id]?.token == token
+            if stillActive {
+                self.inFlightLoads.removeValue(forKey: id)
+            }
+            guard !Task.isCancelled, stillActive, let loaded else { return nil }
+            self.insert(loaded, for: id)
+            return loaded
+        }
+        let entry = InFlightLoad(token: token, isNetworkAccessAllowed: isNetworkAccessAllowed, isPreload: false, task: task)
+        entry.waiters.insert(waiterID)
+        inFlightLoads[id] = entry
+        return await awaitLoad(entry, for: id, waiterID: waiterID)
+    }
+
+    private func awaitLoad(_ entry: InFlightLoad, for id: String, waiterID: UUID) async -> UIImage? {
+        let task = entry.task
+        let entryToken = entry.token
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let current = self.inFlightLoads[id],
+                      current.token == entryToken else { return }
+                current.waiters.remove(waiterID)
+                if !current.isPreload && current.waiters.isEmpty {
+                    self.inFlightLoads.removeValue(forKey: id)
+                    current.task.cancel()
+                }
+            }
+        }
+        if let current = inFlightLoads[id], current.token == entryToken {
+            current.waiters.remove(waiterID)
+        }
+        return Task.isCancelled ? nil : result
+    }
+
+    private nonisolated static func decodeFullResolution(
+        identifier: String,
+        isNetworkAccessAllowed: Bool
+    ) async -> UIImage? {
         if identifier.hasPrefix("file:") {
-            guard let raw = try? await ArchiveMediaLoader.shared.image(identifier: identifier, thumbnail: false) else {
+            guard let raw = try? await ArchiveMediaLoader.shared.image(identifier: identifier, thumbnail: false),
+                  !Task.isCancelled else {
                 return nil
             }
             return await raw.byPreparingForDisplay() ?? raw
         }
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard status == .authorized || status == .limited,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
-            return nil
-        }
-        let box = FullResPreloadRequestBox()
-        let fetched = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                box.start(continuation: continuation) {
-                    let options = PHImageRequestOptions()
-                    options.preferHDR = true
-                    options.deliveryMode = .highQualityFormat
-                    options.isNetworkAccessAllowed = false
-                    return PHImageManager.default().requestImage(
-                        for: asset,
-                        targetSize: PHImageManagerMaximumSize,
-                        contentMode: .aspectFit,
-                        options: options
-                    ) { image, info in
-                        let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
-                        let cancelled = info?[PHImageCancelledKey] as? Bool == true
-                        if cancelled {
-                            box.finish(with: nil)
-                            return
+
+        let detached = Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard !Task.isCancelled else { return nil }
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard status == .authorized || status == .limited,
+                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+                return nil
+            }
+            let box = FullResPreloadRequestBox()
+            let fetched = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    box.start(continuation: continuation) {
+                        let options = PHImageRequestOptions()
+                        options.preferHDR = true
+                        options.deliveryMode = .highQualityFormat
+                        options.isNetworkAccessAllowed = isNetworkAccessAllowed
+                        return PHImageManager.default().requestImage(
+                            for: asset,
+                            targetSize: PHImageManagerMaximumSize,
+                            contentMode: .aspectFit,
+                            options: options
+                        ) { image, info in
+                            let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
+                            let cancelled = info?[PHImageCancelledKey] as? Bool == true
+                            if cancelled {
+                                box.finish(with: nil)
+                                return
+                            }
+                            if degraded { return }
+                            box.finish(with: image)
                         }
-                        if degraded { return }
-                        box.finish(with: image)
                     }
                 }
+            } onCancel: {
+                box.cancel()
             }
-        } onCancel: {
-            box.cancel()
+            guard let fetched, !Task.isCancelled else { return nil }
+            return await fetched.byPreparingForDisplay() ?? fetched
         }
-        guard let fetched, !Task.isCancelled else { return nil }
-        return await fetched.byPreparingForDisplay() ?? fetched
+
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 }
 
@@ -395,7 +745,6 @@ final class MediaPresentation: ObservableObject {
     @Published var errorMessage: String?
     var loadingIndicatorDelay: Duration = .milliseconds(150)
 
-    private var request: PHImageRequestID?
     private var generation = UUID()
     private var fileLoad: Task<Void, Never>?
     private var loadingDelayTask: Task<Void, Never>?
@@ -447,41 +796,21 @@ final class MediaPresentation: ObservableObject {
             }
             return
         }
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
-            errorMessage = L10n.text("viewer.unavailable")
-            AppFeedback.play(.error)
-            return
-        }
         let token = generation
         scheduleLoadingIndicator(id: id, sourceKey: sourceKey, token: token)
-        let options = PHImageRequestOptions()
-        options.preferHDR = true
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .highQualityFormat
-        request = PHImageManager.default().requestImage(
-            for: asset, targetSize: PHImageManagerMaximumSize, contentMode: .aspectFit, options: options
-        ) { [weak self] image, info in
-            let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
-            let cancelled = info?[PHImageCancelledKey] as? Bool == true
-            Task { @MainActor in
-                guard let self, self.generation == token else { return }
-                if cancelled {
-                    self.request = nil
-                    self.clearLoadingIndicator()
-                    return
-                }
-                if degraded { return }
-                self.request = nil
-                self.clearLoadingIndicator()
-                guard let image else {
-                    self.errorMessage = L10n.text("viewer.unavailable")
-                    AppFeedback.play(.error)
-                    return
-                }
-                MediaPreviewImages.shared.insert(image, for: id)
-                // The destination must have a sharp first frame before zooming in.
-                self.selection = MediaViewerSelection(id: id, identifiers: identifiers, image: image)
+        fileLoad = Task { [weak self] in
+            let image = await MediaPreviewImages.shared.fullResolutionImage(for: id, isNetworkAccessAllowed: true)
+            guard let self, self.generation == token, !Task.isCancelled else { return }
+            self.fileLoad = nil
+            self.clearLoadingIndicator()
+            guard let image else {
+                self.errorMessage = L10n.text("viewer.unavailable")
+                AppFeedback.play(.error)
+                return
             }
+            self.preloadAdjacent(around: id, in: identifiers)
+            // The destination must have a sharp first frame before zooming in.
+            self.selection = MediaViewerSelection(id: id, identifiers: identifiers, image: image)
         }
     }
 
@@ -489,8 +818,6 @@ final class MediaPresentation: ObservableObject {
         generation = UUID()
         fileLoad?.cancel()
         fileLoad = nil
-        if let request { PHImageManager.default().cancelImageRequest(request) }
-        request = nil
         clearLoadingIndicator()
     }
 

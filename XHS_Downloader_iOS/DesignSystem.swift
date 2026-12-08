@@ -91,11 +91,7 @@ extension View {
             } else if darkOverlay {
                 self
                     .background {
-                        ZStack {
-                            shape.fill(.ultraThinMaterial)
-                                .environment(\.colorScheme, .dark)
-                            shape.fill(Color.black.opacity(0.45))
-                        }
+                        XHSDarkOverlaySurface(shape: shape)
                     }
                     .overlay {
                         shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
@@ -190,10 +186,16 @@ private struct XHSFrostedSurface<S: InsettableShape>: View {
     let tint: Color?
     let shape: S
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
-            if colorScheme == .dark {
+            if reduceTransparency {
+                shape.fill(Color(uiColor: .secondarySystemGroupedBackground))
+                if let tint {
+                    shape.fill(tint)
+                }
+            } else if colorScheme == .dark {
                 shape.fill(.thinMaterial)
                 if let tint {
                     shape.fill(tint)
@@ -207,6 +209,23 @@ private struct XHSFrostedSurface<S: InsettableShape>: View {
             } else {
                 shape.fill(.regularMaterial)
                 shape.fill(Color.primary.opacity(0.04))
+            }
+        }
+    }
+}
+
+private struct XHSDarkOverlaySurface<S: InsettableShape>: View {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack {
+            if reduceTransparency {
+                shape.fill(Color.black.opacity(0.84))
+            } else {
+                shape.fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .dark)
+                shape.fill(Color.black.opacity(0.45))
             }
         }
     }
@@ -229,11 +248,12 @@ private struct XHSFrostedBorder<S: InsettableShape>: View {
 private struct XHSBarBackdropView: View {
     let edge: VerticalEdge
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let base = Color(uiColor: .systemGroupedBackground)
-        let strong = base.opacity(colorScheme == .dark ? 0.92 : 0.94)
-        let mid = base.opacity(colorScheme == .dark ? 0.72 : 0.78)
+        let strong = base.opacity(reduceTransparency ? 1.0 : (colorScheme == .dark ? 0.92 : 0.94))
+        let mid = base.opacity(reduceTransparency ? 0.96 : (colorScheme == .dark ? 0.72 : 0.78))
         let clear = base.opacity(0)
         LinearGradient(
             stops: edge == .top
@@ -315,6 +335,7 @@ struct XHSGlassButtonStyle: ButtonStyle {
 
 extension ButtonStyle where Self == XHSGlassButtonStyle {
     static var xhsGlass: XHSGlassButtonStyle { XHSGlassButtonStyle() }
+    static func xhsGlass(scale: CGFloat) -> XHSGlassButtonStyle { XHSGlassButtonStyle(scale: scale) }
 }
 
 /// Compact glass action used inside task cards (stop, retry, choose).
@@ -447,7 +468,7 @@ struct GlassSegmentedScope<Value: Hashable>: View {
                         }
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.xhsGlass(scale: 0.96))
                 .accessibilityIdentifier(item.accessibilityID ?? "")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }

@@ -1424,14 +1424,120 @@ struct ExportCompletenessTests {
                               canonicalURL: "https://www.xiaohongshu.com/explore/x?xsec_token=SECRET",
                               title: "t", body: "b", metadata: NoteMetadata(),
                               mediaAssets: [asset],
-                              archiveTextPaths: ["/Users/private/caption.txt"])
+                              archiveTextPaths: ["/Users/private/caption.txt"],
+                              sourceLink: "https://xhslink.com/a/short123?xsec_token=TOPSECRET&xsec_source=app")
         let clean = BackupEntry.redactedNote(note)
         #expect(!clean.canonicalURL.contains("SECRET"))
         #expect(!clean.canonicalURL.contains("xsec_token"))
+        #expect(clean.sourceLink == "https://xhslink.com/a/short123")
+        #expect(clean.sourceLink?.contains("TOPSECRET") == false)
         #expect(clean.archiveTextPaths.isEmpty)
         #expect(clean.mediaAssets.first?.filesPaths == nil)
         #expect(clean.mediaAssets.first?.localIdentifier == "file:")
         #expect(clean.title == "t" && clean.body == "b")
+    }
+
+    @Test func notesCSVExportIncludesBOMMetadataRedactedURLAndBody() async throws {
+        let savedAt = Date(timeIntervalSince1970: 1_762_560_000)
+        let note = StoredNote(
+            id: "note:673f8c2a000000001e034b99",
+            noteID: "673f8c2a000000001e034b99",
+            canonicalURL: "https://www.xiaohongshu.com/explore/673f8c2a000000001e034b99?xsec_token=SECRET_TOKEN",
+            title: "露营,装备清单",
+            body: "第一行\n第二行 \"引号\"",
+            metadata: NoteMetadata(userName: "作者A", userId: "u1", publishTime: "26-11-08", redId: "red888"),
+            createdAt: savedAt,
+            mediaAssets: [
+                MediaAssetRecord(localIdentifier: "p1", fileName: "1.heic", isVideo: false),
+                MediaAssetRecord(localIdentifier: "p2", fileName: "2.heic", isVideo: false)
+            ]
+        )
+        let data = await BackupService.shared.exportCSV(notes: [note])
+        #expect(data.prefix(3) == Data([0xEF, 0xBB, 0xBF]))
+        let text = try #require(String(data: data.dropFirst(3), encoding: .utf8))
+        #expect(text.hasPrefix("id,title,note_id,url,author,red_id,publish_time,saved_at,media_count,body\n"))
+        #expect(text.contains("\"露营,装备清单\""))
+        #expect(text.contains("作者A"))
+        #expect(text.contains("red888"))
+        #expect(text.contains("26-11-08"))
+        #expect(text.contains(",2,"))
+        #expect(text.contains("\"第一行\n第二行 \"\"引号\"\"\""))
+        #expect(!text.contains("SECRET_TOKEN"))
+        #expect(text.contains("https://www.xiaohongshu.com/explore/673f8c2a000000001e034b99"))
+    }
+
+    @Test func archiveUniqueAvoidsDoubleExtensionsAndClampsDOSTimestampYear() throws {
+        var used = Set<String>()
+        let still = BackupService.unique("author/note/photo_01.heic", in: &used,
+                                         keepingExtensionOf: URL(fileURLWithPath: "/tmp/a.heic"))
+        let motion = BackupService.unique("author/note/photo_01.heic", in: &used,
+                                          keepingExtensionOf: URL(fileURLWithPath: "/tmp/a.mov"))
+        let upperCase = BackupService.unique("author/note/IMG_01.HEIC", in: &used,
+                                             keepingExtensionOf: URL(fileURLWithPath: "/tmp/b.heic"))
+        let dottedStem = BackupService.unique("author/note/v1.2_release", in: &used,
+                                              keepingExtensionOf: URL(fileURLWithPath: "/tmp/c.heic"))
+        #expect(still == "author/note/photo_01.heic")
+        #expect(motion == "author/note/photo_01.mov")
+        #expect(!motion.hasSuffix(".heic.mov"))
+        #expect(upperCase == "author/note/IMG_01.heic")
+        #expect(dottedStem == "author/note/v1.2_release.heic")
+
+        let calendar = Calendar(identifier: .gregorian)
+        let ancient = try #require(calendar.date(from: DateComponents(year: 1970, month: 1, day: 1)))
+        let farFuture = try #require(calendar.date(from: DateComponents(year: 2250, month: 6, day: 15)))
+        let (_, ancientDate) = ZipWriter.dosTimestamp(ancient)
+        let (_, futureDate) = ZipWriter.dosTimestamp(farFuture)
+        #expect((ancientDate >> 9) == 0)
+        #expect((futureDate >> 9) == 127)
+    }
+}
+
+struct EngineCoreRegressionTests {
+    @Test func namingFormatterDoesNotDuplicateIndexWhenTemplateIncludesIndexPlaceholder() {
+        let metadata = NoteMetadata(userName: "作者", title: "风景笔记")
+        let paddedPrefs = NamingPreferences(enabled: true, template: "{title}_{index_padded}", timeZone: .current)
+        let rawPrefs = NamingPreferences(enabled: true, template: "{title}_{index}", timeZone: .current)
+        let noIndexPrefs = NamingPreferences(enabled: true, template: "{title}", timeZone: .current)
+
+        let padded = NamingFormatter.makeBaseName(metadata: metadata, fallbackPostId: "post1", index: 1,
+                                                  downloadEpochSeconds: 1_762_560_000, preferences: paddedPrefs)
+        let raw = NamingFormatter.makeBaseName(metadata: metadata, fallbackPostId: "post1", index: 3,
+                                               downloadEpochSeconds: 1_762_560_000, preferences: rawPrefs)
+        let appended = NamingFormatter.makeBaseName(metadata: metadata, fallbackPostId: "post1", index: 2,
+                                                    downloadEpochSeconds: 1_762_560_000, preferences: noIndexPrefs)
+
+        #expect(padded == "风景笔记_01")
+        #expect(!padded.hasSuffix("_01_01"))
+        #expect(raw == "风景笔记_3")
+        #expect(!raw.hasSuffix("_3_03"))
+        #expect(appended == "风景笔记_02")
+    }
+
+    @Test func directImportURLRoundTripsTextAndBehaviorAndSideloadGroupStripsExtension() throws {
+        let sampleText = "快看这篇笔记 https://www.xiaohongshu.com/explore/673f8c2a000000001e034b21?xsec_token=abc&xsec_source=app"
+        let request = ImportRequest(text: sampleText, source: .share, behavior: .select)
+        let url = try #require(request.directImportURL)
+        let parsed = try #require(ImportRequest.directImport(from: url))
+        #expect(parsed.text == sampleText)
+        #expect(parsed.behavior == .select)
+
+        // Default behavior when omitted
+        let defaultURL = try #require(URL(string: "xhsdn://import?text=https%3A%2F%2Fxhslink.com%2Fa%2Fabc"))
+        let parsedDefault = try #require(ImportRequest.directImport(from: defaultURL))
+        #expect(parsedDefault.text == "https://xhslink.com/a/abc")
+        #expect(parsedDefault.behavior == .useSettings)
+
+        // Standard inbox handoff URLs and unrelated schemes must return nil
+        #expect(ImportRequest.directImport(from: request.handoffURL) == nil)
+        #expect(ImportRequest.directImport(from: URL(string: "https://example.com/import?text=abc")!) == nil)
+        #expect(ImportRequest.directImport(from: URL(string: "xhsdn://import?text=%20%20")!) == nil)
+
+        // Personal-team sideload App Group derivation
+        #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: "com.neoruaa.xhsdn.ABC123.ShareExtension")
+                == "group.com.neoruaa.xhsdn.ABC123")
+        #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: "com.neoruaa.xhsdn.ABC123")
+                == "group.com.neoruaa.xhsdn.ABC123")
+        #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: nil) == nil)
     }
 }
 

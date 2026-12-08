@@ -8,11 +8,14 @@ import Combine
 struct BrowserView: View {
     @ObservedObject var settings: AppSettings
     var initialURL: URL? = nil
+    var keepOpenOnImport: Bool = false
     var onImport: (BrowserImport, ImportRequest.Behavior) -> Void
     var onCaptureMetadata: ((BrowserNotePayload) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("browser.zoom") private var storedZoom: Double = 1.0
     @StateObject private var model = BrowserModel()
     @ObservedObject private var session = WebSession.shared
 
@@ -20,6 +23,8 @@ struct BrowserView: View {
     @State private var showsZoom = false
     @State private var isImporting = false
     @State private var zoomBeforeEditing: Double?
+    @State private var toastMessage: String?
+    @State private var toastTask: Task<Void, Never>?
     @FocusState private var addressFocused: Bool
 
     var body: some View {
@@ -32,31 +37,75 @@ struct BrowserView: View {
                             .tint(.coral)
                     }
                 }
+                .overlay(alignment: .bottom) {
+                    if let toastMessage {
+                        Label(toastMessage, systemImage: "checkmark.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .xhsGlass(in: Capsule())
+                            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                            .allowsHitTesting(false)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(XHSDesign.animation(reduceMotion, XHSDesign.snappy), value: toastMessage)
                 .xhsSafeAreaBar(edge: .top, spacing: 0) { addressBar }
                 .xhsSafeAreaBar(edge: .bottom, spacing: 0) { bottomBar }
             .navigationTitle(session.account?.name ?? L10n.text("browser.title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarContent }
             .sheet(isPresented: $showsLinks) {
-                BrowserLinkList(links: model.noteLinks) { link in
-                    showsLinks = false
-                    model.load(link.href)
-                } onImport: { link in
-                    showsLinks = false
-                    onImport(.link(link.href), .direct)
-                }
+                BrowserLinkList(
+                    links: model.noteLinks,
+                    onOpen: { link in
+                        showsLinks = false
+                        model.load(link.href)
+                    },
+                    onImport: { link in
+                        showsLinks = false
+                        onImport(.link(link.href), .direct)
+                        if keepOpenOnImport {
+                            showQueuedToast()
+                        }
+                    },
+                    onBatchImport: { selected in
+                        showsLinks = false
+                        let joined = selected.map(\.href).joined(separator: "\n")
+                        guard !joined.isEmpty else { return }
+                        onImport(.link(joined), .direct)
+                        if keepOpenOnImport {
+                            showQueuedToast()
+                        }
+                    }
+                )
             }
             .sheet(isPresented: $showsZoom) {
                 zoomSheet
                     .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.medium, .large] : [.height(240), .medium])
             }
             .task {
+                let clampedZoom = min(max(storedZoom, 0.5), 2.0)
+                if abs(model.zoom - clampedZoom) > 0.001 {
+                    model.zoom = clampedZoom
+                }
                 model.startSessionObservation()
                 if model.address.isEmpty {
                     model.load(initialURL?.absoluteString ?? "https://www.xiaohongshu.com/explore")
                 }
             }
+            .onChange(of: model.zoom) { _, newValue in
+                let clamped = min(max(newValue, 0.5), 2.0)
+                if abs(storedZoom - clamped) > 0.001 {
+                    storedZoom = clamped
+                }
+            }
             .onDisappear {
+                toastTask?.cancel()
+                toastTask = nil
                 model.stopSessionObservation()
                 Task { await model.refreshSession() }
             }
@@ -70,6 +119,17 @@ struct BrowserView: View {
             } message: { Text(model.alert ?? "") }
         }
         .tint(.coral)
+    }
+
+    private func showQueuedToast(_ message: String = L10n.text("browser.keep_open_queued")) {
+        toastTask?.cancel()
+        toastMessage = message
+        AppFeedback.play(.success)
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            toastMessage = nil
+        }
     }
 
     private var addressBar: some View {
@@ -98,9 +158,37 @@ struct BrowserView: View {
                     model.stop()
                     AppFeedback.play(.deactivation)
                 } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("action.stop"))
+            } else {
+                if !model.address.isEmpty {
+                    Button {
+                        model.address = ""
+                        addressFocused = true
+                        AppFeedback.play(.selection)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.text("browser.clear_address"))
+                    .accessibilityIdentifier("browser-clear-address")
+                }
+                if !addressFocused {
+                    Button {
+                        model.reload()
+                        AppFeedback.play(.confirmation)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.text("browser.reload"))
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -126,75 +214,82 @@ struct BrowserView: View {
                         .padding(.horizontal, 16)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Capsule())
+                        .xhsGlass(tint: .coral, prominent: true, interactive: canImport, in: Capsule())
                 }
-                .buttonStyle(.plain)
-                .xhsGlass(tint: .coral, prominent: true, interactive: canImport, in: Capsule())
+                .buttonStyle(.xhsGlass)
                 .disabled(!canImport)
                 .accessibilityIdentifier("browser-capture-metadata")
             } else {
-                HStack(spacing: 6) {
-                    Button {
-                        importCurrent(.direct)
-                    } label: {
-                        Label(L10n.text("browser.download_this"), systemImage: "arrow.down.circle.fill")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.72)
-                            .foregroundStyle(.white)
-                            .opacity(canImport ? 1 : 0.45)
-                            .padding(.horizontal, 10)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .xhsGlass(tint: .coral, prominent: true, interactive: canImport, in: Capsule())
-                    .disabled(!canImport)
-                    .layoutPriority(1)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        downloadCurrentButton(canImport: canImport, expandWidth: true)
+                        Button {
+                            importCurrent(.select)
+                        } label: {
+                            Label(L10n.text("browser.choose"), systemImage: "checklist")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(.primary)
+                                .opacity(canImport ? 1 : 0.45)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
+                                .xhsGlass(interactive: canImport, in: Capsule())
+                        }
+                        .buttonStyle(.xhsGlass)
+                        .disabled(!canImport)
 
-                    Button {
-                        importCurrent(.select)
-                    } label: {
-                        Label(L10n.text("browser.choose"), systemImage: "checklist")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.72)
-                            .foregroundStyle(.primary)
-                            .opacity(canImport ? 1 : 0.45)
-                            .padding(.horizontal, 9)
-                            .frame(minHeight: 44)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .xhsGlass(interactive: canImport, in: Capsule())
-                    .disabled(!canImport)
+                        Button {
+                            importCurrent(.informationOnly)
+                        } label: {
+                            Label(L10n.text("browser.save_caption"), systemImage: "text.alignleft")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(.primary)
+                                .opacity(canImport ? 1 : 0.45)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
+                                .xhsGlass(interactive: canImport, in: Capsule())
+                        }
+                        .buttonStyle(.xhsGlass)
+                        .disabled(!canImport)
 
-                    Button {
-                        importCurrent(.informationOnly)
-                    } label: {
-                        Label(L10n.text("browser.save_caption"), systemImage: "text.alignleft")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.72)
-                            .foregroundStyle(.primary)
-                            .opacity(canImport ? 1 : 0.45)
-                            .padding(.horizontal, 9)
-                            .frame(minHeight: 44)
-                            .contentShape(Capsule())
+                        linksCircleButton
                     }
-                    .buttonStyle(.plain)
-                    .xhsGlass(interactive: canImport, in: Capsule())
-                    .disabled(!canImport)
 
-                    Button {
-                        model.refreshLinks()
-                        showsLinks = true
-                    } label: {
-                        Image(systemName: "list.bullet.rectangle")
-                            .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
+                    HStack(spacing: 6) {
+                        downloadCurrentButton(canImport: canImport, expandWidth: true)
+                        Button {
+                            importCurrent(.select)
+                        } label: {
+                            Image(systemName: "checklist")
+                                .foregroundStyle(.primary)
+                                .opacity(canImport ? 1 : 0.45)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                                .xhsGlass(interactive: canImport, in: Circle())
+                        }
+                        .buttonStyle(.xhsGlass)
+                        .disabled(!canImport)
+                        .accessibilityLabel(L10n.text("browser.choose"))
+
+                        Button {
+                            importCurrent(.informationOnly)
+                        } label: {
+                            Image(systemName: "text.alignleft")
+                                .foregroundStyle(.primary)
+                                .opacity(canImport ? 1 : 0.45)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                                .xhsGlass(interactive: canImport, in: Circle())
+                        }
+                        .buttonStyle(.xhsGlass)
+                        .disabled(!canImport)
+                        .accessibilityLabel(L10n.text("browser.save_caption"))
+
+                        linksCircleButton
                     }
-                    .buttonStyle(.plain)
-                    .xhsGlass(interactive: true, in: Circle())
-                    .accessibilityLabel(L10n.text("browser.links"))
-                    .accessibilityIdentifier("browser-links-button")
                 }
             }
         }
@@ -202,6 +297,41 @@ struct BrowserView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background { browserBarBackdrop(edge: .bottom) }
+    }
+
+    private func downloadCurrentButton(canImport: Bool, expandWidth: Bool) -> some View {
+        Button {
+            importCurrent(.direct)
+        } label: {
+            Label(L10n.text("browser.download_this"), systemImage: "arrow.down.circle.fill")
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(.white)
+                .opacity(canImport ? 1 : 0.45)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: expandWidth ? .infinity : nil, minHeight: 44)
+                .contentShape(Capsule())
+                .xhsGlass(tint: .coral, prominent: true, interactive: canImport, in: Capsule())
+        }
+        .buttonStyle(.xhsGlass)
+        .disabled(!canImport)
+        .layoutPriority(1)
+    }
+
+    private var linksCircleButton: some View {
+        Button {
+            model.refreshLinks()
+            showsLinks = true
+        } label: {
+            Image(systemName: "list.bullet.rectangle")
+                .foregroundStyle(.primary)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+                .xhsGlass(interactive: true, in: Circle())
+        }
+        .buttonStyle(.xhsGlass)
+        .accessibilityLabel(L10n.text("browser.links"))
+        .accessibilityIdentifier("browser-links-button")
     }
 
     @ViewBuilder
@@ -245,15 +375,13 @@ struct BrowserView: View {
             .disabled(!model.canGoForward)
             .accessibilityLabel(L10n.text("browser.forward"))
 
-            Button {
-                model.reload()
-                AppFeedback.play(.confirmation)
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .accessibilityLabel(L10n.text("browser.reload"))
-
             Menu {
+                Button {
+                    model.reload()
+                    AppFeedback.play(.confirmation)
+                } label: {
+                    Label(L10n.text("browser.reload"), systemImage: "arrow.clockwise")
+                }
                 Button {
                     showsZoom = true
                 } label: {
@@ -272,8 +400,13 @@ struct BrowserView: View {
                     }
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                if #available(iOS 26.0, *) {
+                    Image(systemName: "ellipsis")
+                } else {
+                    Image(systemName: "ellipsis.circle")
+                }
             }
+            .accessibilityLabel(L10n.text("common.more"))
         }
     }
 
@@ -310,9 +443,9 @@ struct BrowserView: View {
                                         .padding(.horizontal, 14)
                                         .frame(minHeight: 36)
                                         .contentShape(Capsule())
+                                        .xhsGlass(tint: selected ? .coral : nil, prominent: selected, interactive: true, in: Capsule())
                                 }
-                                .buttonStyle(.plain)
-                                .xhsGlass(tint: selected ? .coral : nil, prominent: selected, interactive: true, in: Capsule())
+                                .buttonStyle(.xhsGlass)
                             }
                         }
                         .padding(.vertical, 2)
@@ -358,6 +491,9 @@ struct BrowserView: View {
             } else {
                 onImport(.link(url.absoluteString), behavior)
             }
+            if keepOpenOnImport {
+                showQueuedToast()
+            }
         }
     }
 }
@@ -366,8 +502,18 @@ private struct BrowserLinkList: View {
     let links: [BrowserLink]
     let onOpen: (BrowserLink) -> Void
     let onImport: (BrowserLink) -> Void
+    let onBatchImport: ([BrowserLink]) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedIDs = Set<String>()
+
+    private var allSelected: Bool {
+        !links.isEmpty && selectedIDs.count == links.count
+    }
+
+    private var selectedLinks: [BrowserLink] {
+        links.filter { selectedIDs.contains($0.id) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -382,18 +528,41 @@ private struct BrowserLinkList: View {
                 } else {
                     Section {
                         ForEach(links) { link in
-                            Button {
-                                onOpen(link)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(link.title.isEmpty ? link.id : link.title)
-                                        .font(.callout)
-                                        .lineLimit(2)
-                                        .foregroundStyle(.primary)
-                                    Text(link.id)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                            let selected = selectedIDs.contains(link.id)
+                            HStack(spacing: 12) {
+                                Button {
+                                    if selected {
+                                        selectedIDs.remove(link.id)
+                                    } else {
+                                        selectedIDs.insert(link.id)
+                                    }
+                                    AppFeedback.play(.selection)
+                                } label: {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(selected ? Color.coral : Color.secondary)
+                                        .frame(width: 32, height: 32)
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+
+                                Button {
+                                    onOpen(link)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(link.title.isEmpty ? link.id : link.title)
+                                            .font(.callout)
+                                            .lineLimit(2)
+                                            .foregroundStyle(.primary)
+                                        Text(link.id)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
                             .swipeActions {
                                 Button {
@@ -411,14 +580,49 @@ private struct BrowserLinkList: View {
                     }
                 }
             }
+            .xhsSafeAreaBar(edge: .bottom, spacing: 0) {
+                if !selectedIDs.isEmpty {
+                    Button {
+                        onBatchImport(selectedLinks)
+                    } label: {
+                        Label(
+                            L10n.format("browser.batch_download", selectedIDs.count),
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .contentShape(Capsule())
+                        .xhsGlass(tint: .coral, prominent: true, interactive: true, in: Capsule())
+                    }
+                    .buttonStyle(.xhsGlass)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .xhsBarBackdrop(edge: .bottom)
+                    .accessibilityIdentifier("browser-batch-download")
+                }
+            }
             .navigationTitle(L10n.text("browser.links"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if !links.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(L10n.text(allSelected ? "library.deselect_all" : "library.select_all")) {
+                            if allSelected {
+                                selectedIDs.removeAll()
+                            } else {
+                                selectedIDs = Set(links.map(\.id))
+                            }
+                            AppFeedback.play(.selection)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L10n.text("common.done")) { dismiss() }
                 }
             }
         }
+        .tint(.coral)
     }
 }
 
@@ -461,8 +665,21 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     @Published var noteLinks: [BrowserLink] = []
     @Published var currentURL: URL?
     @Published var alert: String?
-    @Published var zoom: Double = 1.0 {
-        didSet { webView.pageZoom = zoom }
+    @Published var zoom: Double = {
+        if let saved = UserDefaults.standard.object(forKey: "browser.zoom") as? Double {
+            return min(max(saved, 0.5), 2.0)
+        }
+        return 1.0
+    }() {
+        didSet {
+            let clamped = min(max(zoom, 0.5), 2.0)
+            if abs(zoom - clamped) > 0.001 {
+                zoom = clamped
+                return
+            }
+            webView.pageZoom = clamped
+            UserDefaults.standard.set(clamped, forKey: "browser.zoom")
+        }
     }
 
     private(set) lazy var webView: WKWebView = {
@@ -649,13 +866,21 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         let script = """
         (() => {
           const out = [];
-          const seen = new Set();
-          document.querySelectorAll('a[href*="/explore/"], a[href*="/discovery/item/"]').forEach(a => {
+          const byId = new Map();
+          document.querySelectorAll('a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/user/profile/"]').forEach(a => {
             const href = a.href || '';
-            const m = href.match(/(?:explore|item)\\/([0-9a-zA-Z]{24})/);
-            if (!m || seen.has(m[1])) return;
-            seen.add(m[1]);
-            out.push({id: m[1], href: href, title: (a.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80)});
+            const m = href.match(/(?:\\/explore\\/|\\/discovery\\/item\\/|\\/user\\/profile\\/[^/?#]+\\/)([0-9a-zA-Z]{24})(?:[/?#]|$)/);
+            if (!m) return;
+            const id = m[1];
+            const title = (a.innerText || a.getAttribute('title') || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
+            if (byId.has(id)) {
+              const existing = byId.get(id);
+              if (!existing.title && title) existing.title = title;
+              return;
+            }
+            const item = {id: id, href: href, title: title};
+            byId.set(id, item);
+            out.push(item);
           });
           return JSON.stringify(out.slice(0, 200));
         })()

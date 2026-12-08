@@ -119,7 +119,8 @@ struct LibraryNote: Identifiable, Hashable {
         let matchesType = filter == 0 ||
             (filter == 1 && (media.isEmpty || media.contains { !$0.isVideo })) ||
             (filter == 2 && media.contains { $0.isVideo }) ||
-            (filter == 3 && media.contains { $0.isLive })
+            (filter == 3 && media.contains { $0.isLive }) ||
+            (filter == 4 && media.isEmpty)
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard matchesType else { return false }
         guard !query.isEmpty else { return true }
@@ -163,8 +164,9 @@ enum NoteLibrary {
         for task in tasks.sorted(by: { $0.createdAt > $1.createdAt }) {
             var seen = Set<String>()
             let available = task.mediaAssets.compactMap { record -> LibraryMedia? in
-                guard seen.insert(record.localIdentifier).inserted else { return nil }
-                return lookup[record.localIdentifier]
+                guard let item = LibraryMedia(record: record, lookup: lookup) else { return nil }
+                guard seen.insert(item.id).inserted else { return nil }
+                return item
             }
             let metadata = task.resolvedNote?.metadata
             let body = task.noteText.isEmpty ? task.resolvedNote?.body ?? "" : task.noteText
@@ -380,8 +382,9 @@ enum XHSAppLink {
     /// Returns a `xhsdiscover://item/<noteID>` URL when `sourceURL` is a web
     /// route (such as `/explore/<id>` or `/user/profile/<uid>/<id>`) that
     /// Xiaohongshu does not register for Universal Links. Universal-Link routes
-    /// (`/discovery/item/*` and `xhslink.com/*`) return `nil` so iOS hands them
-    /// to Xiaohongshu natively without discarding short-link tokens.
+    /// (`/discovery/item/*`, `xhslink.com/*`, and `xhslink.cn/*`) return `nil`
+    /// so iOS hands them to Xiaohongshu natively without discarding short-link
+    /// tokens.
     static func noteAppURL(noteID: String?, sourceURL: URL?) -> URL? {
         if let sourceURL, isUniversalLinkNoteURL(sourceURL) {
             return nil
@@ -469,7 +472,8 @@ enum XHSAppLink {
 
     private static func isUniversalLinkNoteURL(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
-        if host == "xhslink.com" || host.hasSuffix(".xhslink.com") {
+        if host == "xhslink.com" || host.hasSuffix(".xhslink.com")
+            || host == "xhslink.cn" || host.hasSuffix(".xhslink.cn") {
             return true
         }
         if host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com") {

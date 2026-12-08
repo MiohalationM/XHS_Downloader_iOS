@@ -22,11 +22,35 @@ struct ImportRequest: Codable, Identifiable, Sendable {
         URL(string: "xhsdn://import?request=\(id.uuidString)")!
     }
 
+    var directImportURL: URL? {
+        var components = URLComponents()
+        components.scheme = "xhsdn"
+        components.host = "import"
+        components.queryItems = [
+            URLQueryItem(name: "text", value: text),
+            URLQueryItem(name: "behavior", value: behavior.rawValue)
+        ]
+        return components.url
+    }
+
     static func requestID(from url: URL) -> UUID? {
-        guard url.scheme?.lowercased() == "xhsdn", url.host == "import",
+        guard url.scheme?.lowercased() == "xhsdn", url.host?.lowercased() == "import",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let value = components.queryItems?.first(where: { $0.name == "request" })?.value else { return nil }
         return UUID(uuidString: value)
+    }
+
+    static func directImport(from url: URL) -> (text: String, behavior: Behavior)? {
+        guard url.scheme?.lowercased() == "xhsdn",
+              url.host?.lowercased() == "import",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems,
+              let rawText = items.first(where: { $0.name == "text" })?.value else { return nil }
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let behavior = items.first(where: { $0.name == "behavior" })?.value
+            .flatMap(Behavior.init(rawValue:)) ?? .useSettings
+        return (text: trimmed, behavior: behavior)
     }
 }
 
@@ -66,22 +90,57 @@ enum ImportText {
 /// Both processes use immutable, individual files. Acknowledgement happens only
 /// after the main app has persisted the corresponding tasks.
 struct ImportInbox {
-    static let groupIdentifier: String = {
+    static let configuredGroupIdentifier: String = {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "XHSAppGroupIdentifier") as? String {
             let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, !trimmed.hasPrefix("$(") { return trimmed }
         }
         return "group.com.neoruaa.xhsdn"
     }()
+
+    /// Derives `group.<hostBundleID>` for personal-team sideloads where signing
+    /// tools rewrite bundle IDs and App Group entitlements without updating
+    /// `XHSAppGroupIdentifier` in `Info.plist`.
+    static func derivedGroupIdentifier(forBundleIdentifier bundleID: String?) -> String? {
+        guard var id = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+            return nil
+        }
+        let suffix = ".ShareExtension"
+        if id.count > suffix.count, id.lowercased().hasSuffix(suffix.lowercased()) {
+            id = String(id.dropLast(suffix.count))
+        }
+        guard !id.isEmpty else { return nil }
+        return "group." + id
+    }
+
+    static let groupIdentifier: String = {
+        let primary = configuredGroupIdentifier
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: primary) != nil {
+            return primary
+        }
+        if let derived = derivedGroupIdentifier(forBundleIdentifier: Bundle.main.bundleIdentifier),
+           derived != primary,
+           FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
+            return derived
+        }
+        return primary
+    }()
     let directory: URL
 
     static func shared() throws -> ImportInbox {
-        guard let root = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: groupIdentifier
-        ) else {
-            throw CocoaError(.fileNoSuchFile)
+        let candidates = [
+            configuredGroupIdentifier,
+            derivedGroupIdentifier(forBundleIdentifier: Bundle.main.bundleIdentifier)
+        ].compactMap { $0 }
+        var seen = Set<String>()
+        for identifier in candidates where seen.insert(identifier).inserted {
+            if let root = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: identifier
+            ) {
+                return ImportInbox(directory: root.appendingPathComponent("ImportInbox", isDirectory: true))
+            }
         }
-        return ImportInbox(directory: root.appendingPathComponent("ImportInbox", isDirectory: true))
+        throw CocoaError(.fileNoSuchFile)
     }
 
     func append(_ request: ImportRequest) throws {

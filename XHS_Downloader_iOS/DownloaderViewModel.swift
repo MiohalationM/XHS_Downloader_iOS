@@ -216,6 +216,7 @@ final class DownloadCoordinator: ObservableObject {
     let settings: AppSettings
 
     private let store: any DownloadTaskStoring
+    private let isDefaultStore: Bool
     private let noteStore: NoteStore
     /// Used only when a task carries no snapshot (very old records) and by
     /// callers that need an ad-hoc resolver. Per-task work builds its own
@@ -292,6 +293,7 @@ final class DownloadCoordinator: ObservableObject {
         activeBackgroundKeys: (@Sendable () async -> Set<String>)? = nil
     ) {
         self.settings = settings
+        self.isDefaultStore = (store == nil)
         self.store = store ?? DownloadTaskStore()
         let resolvedNoteStore = noteStore ?? NoteStore(fileURL: store.map { $0.fileURL.deletingLastPathComponent().appendingPathComponent("notes-v1.json") })
         self.noteStore = resolvedNoteStore
@@ -309,6 +311,12 @@ final class DownloadCoordinator: ObservableObject {
         self.hiddenMediaIDs = Set(settings.defaults.stringArray(forKey: "library.hidden_media_ids") ?? [])
         startup = Task { [weak self] in
             guard let self else { return }
+            let startupDrain = self.injectedSession == nil ? BackgroundTransfers.shared.beginBackgroundDrain() : nil
+            defer {
+                if let startupDrain {
+                    BackgroundTransfers.shared.endBackgroundDrain(startupDrain)
+                }
+            }
             if let initialTasks {
                 do {
                     try await self.store.save(initialTasks)
@@ -324,6 +332,7 @@ final class DownloadCoordinator: ObservableObject {
             self.notes = loadedNotes
             self.migrateNotesFromTasksIfNeeded(loaded: loadedNotes)
             self.migrateLibraryIdentifiers()
+            self.mergeLegacyBookmarksIntoLikesIfNeeded()
             self.restoreArchiveGrants()
             self.bumpLibraryRevision()
             let hasDownloading = self.tasks.contains { $0.status == .downloading }
@@ -335,7 +344,9 @@ final class DownloadCoordinator: ObservableObject {
             await self.flushPersistence()
             self.isLoaded = true
             self.schedule()
-            if !hasDownloading {
+            if self.isDefaultStore {
+                self.scheduleStartupOrphanCleanup()
+            } else if !hasDownloading {
                 Task { BackgroundTransfers.shared.cancelUnattachedTransfers() }
             }
             if let error = self.loadError { self.alertMessage = L10n.format("library.load.failed", error) }
@@ -419,6 +430,17 @@ final class DownloadCoordinator: ObservableObject {
         AppFeedback.play(likedNotes.contains(noteID) ? .activation : .deactivation)
     }
 
+    func setLiked(_ noteIDs: Set<String>, liked: Bool) {
+        guard !noteIDs.isEmpty else { return }
+        let previous = likedNotes
+        if liked { likedNotes.formUnion(noteIDs) }
+        else { likedNotes.subtract(noteIDs) }
+        guard previous != likedNotes else { return }
+        bumpLibraryRevision()
+        persistLibraryPreferences()
+        AppFeedback.play(liked ? .activation : .deactivation)
+    }
+
     func toggleBookmark(noteID: String) {
         if !bookmarkedNotes.insert(noteID).inserted { bookmarkedNotes.remove(noteID) }
         bumpLibraryRevision()
@@ -477,7 +499,12 @@ final class DownloadCoordinator: ObservableObject {
         var policy = settings.policy
         policy.filesBookmark = nil
         policy.proxy = ""
-        let naming = NamingPreferences.load()
+        let defaults = settings.defaults
+        let namingEnabled = defaults.object(forKey: NamingPreferences.enableKey) as? Bool ?? policy.namingEnabled
+        let rawTemplate = defaults.string(forKey: NamingPreferences.templateKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let namingTemplate = (rawTemplate?.isEmpty == false ? rawTemplate! : policy.namingTemplate)
+        let rawZone = defaults.string(forKey: NamingPreferences.timezoneKey) ?? policy.namingTimezone
+        let namingTimeZone = TimeZone(identifier: rawZone)?.identifier ?? TimeZone.current.identifier
         return BackupSettings(policy: policy,
                               livePhotoMode: settings.livePhotoMode,
                               selectiveDownload: settings.selectiveDownload,
@@ -487,9 +514,9 @@ final class DownloadCoordinator: ObservableObject {
                               appearance: settings.appearance,
                               keepScreenAwake: settings.keepScreenAwake,
                               clipboardSuggestions: settings.clipboardSuggestions,
-                              namingEnabled: naming.enabled,
-                              namingTemplate: naming.template,
-                              namingTimeZone: naming.timeZone.identifier)
+                              namingEnabled: namingEnabled,
+                              namingTemplate: namingTemplate,
+                              namingTimeZone: namingTimeZone)
     }
 
     func setRemark(_ remark: String, for authorKey: String) {
@@ -509,21 +536,30 @@ final class DownloadCoordinator: ObservableObject {
 
     // MARK: - Note library
 
+    private static func hasConflictingExplicitNoteKey(_ lhs: StoredNote, _ rhs: StoredNote) -> Bool {
+        lhs.id.hasPrefix("note:") && rhs.id.hasPrefix("note:") && lhs.id != rhs.id
+    }
+
     /// Matches two stored notes that represent the same Xiaohongshu post even
     /// when one was created under a legacy `"url:..."` key and the other under
-    /// `"note:<noteID>"`.
+    /// `"note:<noteID>"`. Two distinct explicit `"note:..."` keys are never
+    /// cross-merged.
     private static func matchingNoteIndex(for candidate: StoredNote, in list: [StoredNote]) -> Int? {
         if let exact = list.firstIndex(where: { $0.id == candidate.id }) {
             return exact
         }
         if let candidateNoteID = NoteMediaReconciler.effectiveNoteID(of: candidate),
-           let byNoteID = list.firstIndex(where: { NoteMediaReconciler.effectiveNoteID(of: $0) == candidateNoteID }) {
+           let byNoteID = list.firstIndex(where: {
+               !hasConflictingExplicitNoteKey($0, candidate)
+                   && NoteMediaReconciler.effectiveNoteID(of: $0) == candidateNoteID
+           }) {
             return byNoteID
         }
         let candidateLinks = [candidate.canonicalURL, candidate.sourceLink]
             .compactMap(nonEmptyTrimmed)
         guard !candidateLinks.isEmpty else { return nil }
         return list.firstIndex { existing in
+            guard !hasConflictingExplicitNoteKey(existing, candidate) else { return false }
             let existingLinks = [existing.canonicalURL, existing.sourceLink]
                 .compactMap(nonEmptyTrimmed)
             for left in candidateLinks {
@@ -597,13 +633,30 @@ final class DownloadCoordinator: ObservableObject {
         return combined
     }
 
+    internal static func resolveTransitiveIDRemap(_ raw: [String: String]) -> [String: String] {
+        guard !raw.isEmpty else { return [:] }
+        var resolved: [String: String] = [:]
+        for key in raw.keys {
+            var current = key
+            var visited = Set<String>([current])
+            while let next = raw[current], next != current, visited.insert(next).inserted {
+                current = next
+            }
+            if current != key {
+                resolved[key] = current
+            }
+        }
+        return resolved
+    }
+
     private func remapLibraryNoteIDs(_ mapping: [String: String]) {
-        guard !mapping.isEmpty else { return }
-        let remappedLikes = Set(likedNotes.map { mapping[$0] ?? $0 })
-        let remappedBookmarks = Set(bookmarkedNotes.map { mapping[$0] ?? $0 })
+        let resolved = Self.resolveTransitiveIDRemap(mapping)
+        guard !resolved.isEmpty else { return }
+        let remappedLikes = Set(likedNotes.map { resolved[$0] ?? $0 })
+        let remappedBookmarks = Set(bookmarkedNotes.map { resolved[$0] ?? $0 })
         var collectionsChanged = false
         for index in collections.indices {
-            let next = Set(collections[index].noteIDs.map { mapping[$0] ?? $0 })
+            let next = Set(collections[index].noteIDs.map { resolved[$0] ?? $0 })
             if next != collections[index].noteIDs {
                 collections[index].noteIDs = next
                 collectionsChanged = true
@@ -674,6 +727,8 @@ final class DownloadCoordinator: ObservableObject {
             }
         }
 
+        let resolvedIDRemap = Self.resolveTransitiveIDRemap(idRemap)
+
         let sortedReconciled = reconciled.sorted {
             $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
         }
@@ -683,7 +738,7 @@ final class DownloadCoordinator: ObservableObject {
 
         var taskKeysChanged = false
         for index in tasks.indices {
-            if let currentKey = tasks[index].noteKey, let mapped = idRemap[currentKey], mapped != currentKey {
+            if let currentKey = tasks[index].noteKey, let mapped = resolvedIDRemap[currentKey], mapped != currentKey {
                 tasks[index].noteKey = mapped
                 taskKeysChanged = true
             } else if tasks[index].noteKey == nil, let projected = storedNote(from: tasks[index]) {
@@ -695,17 +750,32 @@ final class DownloadCoordinator: ObservableObject {
         }
 
         let notesChanged = sortedReconciled != sortedLoaded
-        guard notesChanged || taskKeysChanged || !idRemap.isEmpty else { return }
+        guard notesChanged || taskKeysChanged || !resolvedIDRemap.isEmpty else { return }
         if notesChanged {
             notes = sortedReconciled
         }
-        if !idRemap.isEmpty {
-            remapLibraryNoteIDs(idRemap)
+        if !resolvedIDRemap.isEmpty {
+            remapLibraryNoteIDs(resolvedIDRemap)
         }
         bumpLibraryRevision()
         persistNotes()
         if addedAnyNew || taskKeysChanged {
             migrateLibraryIdentifiers()
+        }
+    }
+
+    /// One-shot migration folding legacy `bookmarkedNotes` into `likedNotes` so
+    /// the unified favorites surface never drops previously bookmarked notes.
+    private func mergeLegacyBookmarksIntoLikesIfNeeded() {
+        let marker = "library.mergeBookmarksIntoLikes.v1"
+        guard !settings.defaults.bool(forKey: marker) else { return }
+        settings.defaults.set(true, forKey: marker)
+        guard !bookmarkedNotes.isEmpty else { return }
+        let before = likedNotes
+        likedNotes.formUnion(bookmarkedNotes)
+        if likedNotes != before {
+            bumpLibraryRevision()
+            persistLibraryPreferences()
         }
     }
 
@@ -1135,8 +1205,8 @@ final class DownloadCoordinator: ObservableObject {
         for id in related { stop(taskID: id, feedback: false) }
         for id in related { await jobs[id]?.value }
         let current = notes.filter { ids.contains($0.id) }
+        let protected = protectedReferences(excludingNotes: ids, excludingTasks: related)
         if deleteMedia {
-            let protected = protectedReferences(excludingNotes: ids, excludingTasks: related)
             let protectedPhotoIDs = protected.photoIDs
             let protectedPaths = protected.paths
             var media = Set<String>()
@@ -1175,16 +1245,30 @@ final class DownloadCoordinator: ObservableObject {
             // Keep originals in Apple Photos, but remove them from the app's
             // dedicated album and record them as hidden so deleted notes never
             // immediately resurrect as standalone orphan cards in the feed.
+            // Still exclude assets referenced by surviving notes/tasks.
             let keptPhotoIDs = Set(
                 current.flatMap(\.mediaAssets).map(\.localIdentifier) + Array(additionalMedia)
-            ).filter { !$0.hasPrefix("file:") && !$0.isEmpty }
+            ).filter { !$0.hasPrefix("file:") && !$0.isEmpty && !protected.photoIDs.contains($0) }
             if !keptPhotoIDs.isEmpty {
                 await photoLibrary.removeAssetsFromAppAlbum(localIdentifiers: Array(keptPhotoIDs))
                 hiddenMediaIDs.formUnion(keptPhotoIDs)
-                settings.defaults.set(Array(hiddenMediaIDs), forKey: "library.hidden_media_ids")
+                settings.defaults.set(Array(hiddenMediaIDs).sorted(), forKey: "library.hidden_media_ids")
+            }
+        }
+        for task in tasks where related.contains(task.id) {
+            for path in (task.stagedFiles ?? [:]).values {
+                try? FileManager.default.removeItem(atPath: path)
             }
         }
         tasks.removeAll { related.contains($0.id) }
+        if let focused = focusedTask, related.contains(focused.id) {
+            focusedTask = nil
+        }
+        if !related.isEmpty {
+            let keepKeys = tasks.filter { $0.status == .queued || $0.status == .downloading }
+                .reduce(into: Set<String>()) { $0.formUnion(expectedBackgroundTransferKeys(for: $1)) }
+            BackgroundTransfers.shared.cancelUnattachedTransfers(preservingKeys: keepKeys, clearCache: true)
+        }
         notes.removeAll { ids.contains($0.id) }
         for id in ids {
             repairStates.removeValue(forKey: id)
@@ -1221,6 +1305,7 @@ final class DownloadCoordinator: ObservableObject {
         let candidateNoteID = URL(string: link).flatMap(XHSURLDetector.noteID(from:))
         return notes.contains { note in
             XHSURLDetector.linksMatch(note.canonicalURL, link)
+                || (note.sourceLink.map { XHSURLDetector.linksMatch($0, link) } ?? false)
                 || (candidateNoteID != nil && note.noteID == candidateNoteID)
         }
     }
@@ -1648,7 +1733,9 @@ final class DownloadCoordinator: ObservableObject {
            let existingRemark = authorRemarks[oldName],
            authorRemarks[newUserId] == nil {
             authorRemarks[newUserId] = existingRemark
-            authorRemarks.removeValue(forKey: oldName)
+            if !notes.contains(where: { Self.storedAuthorKey(for: $0) == oldName }) {
+                authorRemarks.removeValue(forKey: oldName)
+            }
             remarksChanged = true
             persistLibraryPreferences()
         }
@@ -2108,8 +2195,9 @@ final class DownloadCoordinator: ObservableObject {
         guard !deletingTaskIDs.contains(taskID), let task = task(for: taskID),
               [.paused, .cancelled, .failed, .partial].contains(task.status) else { return }
         update(taskID) { task in
-            if task.status == .failed || task.status == .partial
-                || (task.mediaCount > 0 && task.resolvedNote?.media.isEmpty == true) { task.resolvedNote = nil }
+            if task.mediaCount > 0 && task.resolvedNote?.media.isEmpty == true {
+                task.resolvedNote = nil
+            }
             task.status = .queued
             task.failedCount = 0
             task.errorMessage = nil
@@ -2117,6 +2205,55 @@ final class DownloadCoordinator: ObservableObject {
         }
         schedule()
         if feedback { AppFeedback.play(.confirmation) }
+    }
+
+    func retryTaskWithBrowserPayload(_ payload: BrowserNotePayload, taskID: UUID) {
+        guard !deletingTaskIDs.contains(taskID), let existing = task(for: taskID) else { return }
+        if jobs[taskID] != nil {
+            jobs[taskID]?.cancel()
+        }
+        let policy = existing.policy ?? settings.policy
+        let naming = namingContext(for: existing, policy: policy)
+        guard let note = try? downloader.resolveNote(
+            data: payload.note,
+            noteID: payload.noteID,
+            canonicalURL: payload.pageURL,
+            comments: payload.comments,
+            naming: naming
+        ) else {
+            alertMessage = L10n.text("error.parsing")
+            return
+        }
+        update(taskID) { record in
+            record.resolvedNote = note
+            record.normalizedURL = payload.pageURL.absoluteString
+            record.title = note.title
+            record.noteText = note.body
+            record.noteType = inferNoteType(note.media)
+            record.mediaCount = note.media.count
+            record.noteKey = StoredNote.key(noteID: note.noteID, url: payload.pageURL.absoluteString)
+            if var results = record.resourceResults {
+                for (key, value) in results where value.state == .failed {
+                    var entry = value
+                    entry.state = .queued
+                    entry.error = nil
+                    entry.received = 0
+                    entry.expected = 0
+                    entry.speed = 0
+                    if entry.photos?.state == .failed { entry.photos = DestinationResult() }
+                    if entry.files?.state == .failed { entry.files = DestinationResult() }
+                    results[key] = entry
+                }
+                record.resourceResults = results
+            }
+            record.status = .queued
+            record.failedCount = 0
+            record.errorMessage = nil
+            record.bytesPerSecond = 0
+        }
+        syncNote(for: taskID)
+        schedule()
+        AppFeedback.play(.confirmation)
     }
 
     func deleteTask(taskID: UUID, deletePhotos: Bool) async {
@@ -2140,6 +2277,8 @@ final class DownloadCoordinator: ObservableObject {
                     if !isPhotosCancellation(error) { alertMessage = error.localizedDescription }
                     return
                 }
+                MediaThumbnailCache.shared.remove(identifiers: identifiers)
+                MediaPreviewImages.shared.remove(identifiers: identifiers)
                 removeMediaReferences(Set(identifiers))
             }
         }
@@ -2149,9 +2288,12 @@ final class DownloadCoordinator: ObservableObject {
             try? FileManager.default.removeItem(atPath: path)
         }
         tasks.removeAll { $0.id == taskID }
+        if focusedTask?.id == taskID {
+            focusedTask = nil
+        }
         let keepKeys = tasks.filter { $0.status == .queued || $0.status == .downloading }
             .reduce(into: Set<String>()) { $0.formUnion(expectedBackgroundTransferKeys(for: $1)) }
-        BackgroundTransfers.shared.cancelUnattachedTransfers(preservingKeys: keepKeys)
+        BackgroundTransfers.shared.cancelUnattachedTransfers(preservingKeys: keepKeys, clearCache: true)
         if await persistNotes().value { AppFeedback.play(.success) }
     }
 
@@ -2170,10 +2312,75 @@ final class DownloadCoordinator: ObservableObject {
                 }
             }
             tasks.removeAll { ids.contains($0.id) }
+            if let focused = focusedTask, ids.contains(focused.id) {
+                focusedTask = nil
+            }
             BackgroundTransfers.shared.cancelUnattachedTransfers(clearCache: true)
             let saved = persistNotes()
             if await saved.value { AppFeedback.play(.success) }
         }
+    }
+
+    func clearPendingTransferCaches() async {
+        await waitUntilLoaded()
+        let activeStatuses: Set<TaskStatus> = [.queued, .downloading, .waitingForUser]
+        let activeTasks = tasks.filter { activeStatuses.contains($0.status) || jobs[$0.id] != nil }
+        let activeStagedPaths = Set(
+            activeTasks.flatMap { ($0.stagedFiles ?? [:]).values }.map(ArchiveGrant.normalizedPath)
+        )
+        let activeTransferKeys = activeTasks.reduce(into: Set<String>()) {
+            $0.formUnion(expectedBackgroundTransferKeys(for: $1))
+        }
+        await Self.removeUnreferencedTransferFiles(keepingPaths: activeStagedPaths)
+        await BackgroundTransfers.shared.cancelUnattachedTransfersAndWait(
+            preservingKeys: activeTransferKeys,
+            clearCache: true
+        )
+        var changed = false
+        for index in tasks.indices {
+            guard var staged = tasks[index].stagedFiles, !staged.isEmpty else { continue }
+            let beforeCount = staged.count
+            staged = staged.filter { FileManager.default.fileExists(atPath: $0.value) }
+            if staged.count != beforeCount {
+                tasks[index].stagedFiles = staged.isEmpty ? nil : staged
+                changed = true
+            }
+        }
+        if changed {
+            _ = await persist().value
+        }
+    }
+
+    private func scheduleStartupOrphanCleanup() {
+        let retainedTasks = tasks.filter { $0.status != .completed && $0.status != .cancelled }
+        let retainedStagedPaths = Set(
+            retainedTasks.flatMap { ($0.stagedFiles ?? [:]).values }.map(ArchiveGrant.normalizedPath)
+        )
+        let retainedKeys = retainedTasks.reduce(into: Set<String>()) {
+            $0.formUnion(expectedBackgroundTransferKeys(for: $1))
+        }
+        Task(priority: .utility) {
+            await Self.removeUnreferencedTransferFiles(keepingPaths: retainedStagedPaths)
+            BackgroundTransfers.shared.cancelUnattachedTransfers(preservingKeys: retainedKeys, clearCache: true)
+        }
+    }
+
+    private static func removeUnreferencedTransferFiles(keepingPaths: Set<String>) async {
+        await Task.detached(priority: .utility) {
+            let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Transfers", isDirectory: true)
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            for file in files {
+                let normalized = ArchiveGrant.normalizedPath(file.path)
+                if !keepingPaths.contains(normalized) {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }.value
     }
 
     /// Called after Photos or Files deletion. Both task rows and stored notes
@@ -2278,6 +2485,14 @@ final class DownloadCoordinator: ObservableObject {
         showSelection(taskID: next.id)
     }
 
+    func suspendSelection(taskID: UUID) {
+        if selectionState?.taskID == taskID {
+            selectionState = nil
+        }
+        schedule()
+        AppFeedback.play(.navigation)
+    }
+
     func cancelSelection() {
         guard let state = selectionState else { return }
         selectionState = nil
@@ -2338,14 +2553,18 @@ final class DownloadCoordinator: ObservableObject {
             }
         }
         tasks.removeAll { ids.contains($0.id) }
+        if let focused = focusedTask, ids.contains(focused.id) {
+            focusedTask = nil
+        }
         let saved = persist()
         Task { if await saved.value { AppFeedback.play(.success) } }
     }
 
     /// Retrying only the failed slots keeps already saved media untouched: the
     /// completed identity set survives and every failed slot returns to queued.
-    /// The resolved note is dropped so expired media addresses are refreshed;
-    /// successful slots are matched by their stable identity, not by URL.
+    /// Existing `resolvedNote` is preserved so staged files or browser-captured
+    /// payloads retry immediately without unnecessary network re-resolves; if
+    /// CDN URLs have expired, `run(taskID:)` re-resolves automatically.
     func retryFailedResources(taskID: UUID) {
         guard jobs[taskID] == nil, let task = task(for: taskID) else { return }
         let failedKeys = (task.resourceResults ?? [:]).filter { $0.value.state == .failed }.map(\.key)
@@ -2366,9 +2585,9 @@ final class DownloadCoordinator: ObservableObject {
                 results[key] = entry
             }
             record.resourceResults = results
-            // Expired URLs are the usual cause of a failed slot, so the note is
-            // re-resolved. Successful assets and their keys are preserved.
-            record.resolvedNote = nil
+            if record.mediaCount > 0 && record.resolvedNote?.media.isEmpty == true {
+                record.resolvedNote = nil
+            }
             record.status = .queued
             record.failedCount = 0
             record.errorMessage = nil
@@ -2391,22 +2610,23 @@ final class DownloadCoordinator: ObservableObject {
             return try await self.restoreBackup(document)
         }
         writes = Task { (try? await restore.value) != nil }
-        let summary = try await restore.value
+        let outcome = try await restore.value
         // A download or author repair may have advanced while either save was
         // suspended. Flush the reconciled state before declaring completion.
         guard await persist().value else {
             throw BackupError.partialImport(alertMessage ?? L10n.text("backup.error.finalize"))
         }
-        applyLibraryBackupPreferences(document)
+        applyLibraryBackupPreferences(document, idRemap: outcome.idRemap)
         await BackupService.shared.restoreAvatars(document.avatars)
-        return summary
+        return outcome.summary
     }
 
-    private func restoreBackup(_ document: BackupDocument) async throws -> BackupImportSummary {
+    private func restoreBackup(_ document: BackupDocument) async throws -> (summary: BackupImportSummary, idRemap: [String: String]) {
         guard document.version <= BackupDocument.currentVersion else {
             throw BackupError.unsupportedVersion(document.version)
         }
         var summary = BackupImportSummary()
+        var idRemap: [String: String] = [:]
         let originalTasks = tasks
         let originalNotes = notes
         var restoredTasks = tasks
@@ -2416,12 +2636,30 @@ final class DownloadCoordinator: ObservableObject {
         }.compactMap { $0.noteKey ?? storedNote(from: $0)?.id }.map(BackupEntry.portableNoteKey))
 
         for value in document.notes {
-            guard !activeNoteIDs.contains(BackupEntry.portableNoteKey(value.id)) else { summary.skipped += 1; continue }
+            let incoming = BackupEntry.redactedNote(value)
+            let incomingPortableKey = BackupEntry.portableNoteKey(incoming.id)
+            guard !activeNoteIDs.contains(incomingPortableKey) else {
+                summary.notesSkipped += 1
+                continue
+            }
             // A portable file cannot grant access to local paths. Existing local
             // grants and archive paths survive the merge independently.
-            let incoming = BackupEntry.redactedNote(value)
-            if let index = restoredNotes.firstIndex(where: { BackupEntry.portableNoteKey($0.id) == incoming.id }) {
+            let matchedIndex = Self.matchingNoteIndex(for: incoming, in: restoredNotes)
+                ?? restoredNotes.firstIndex(where: { BackupEntry.portableNoteKey($0.id) == incoming.id })
+            if let index = matchedIndex {
+                let existingPortableKey = BackupEntry.portableNoteKey(restoredNotes[index].id)
+                guard !activeNoteIDs.contains(existingPortableKey) else {
+                    summary.notesSkipped += 1
+                    continue
+                }
                 var merged = restoredNotes[index]
+                let previousID = merged.id
+                if merged.id.hasPrefix("url:"), incoming.id.hasPrefix("note:") {
+                    merged.id = incoming.id
+                }
+                if merged.noteID == nil, let incomingNoteID = NoteMediaReconciler.effectiveNoteID(of: incoming) {
+                    merged.noteID = incomingNoteID
+                }
                 if !incoming.title.isEmpty { merged.title = incoming.title }
                 if !incoming.body.isEmpty { merged.body = incoming.body }
                 merged.metadata = Self.mergeMetadata(merged.metadata, incoming.metadata)
@@ -2429,10 +2667,16 @@ final class DownloadCoordinator: ObservableObject {
                 merged.sourceLink = Self.mergeSourceLink(merged.sourceLink, incoming.sourceLink)
                 merged.updatedAt = Date()
                 restoredNotes[index] = merged
-                summary.merged += 1
+                if merged.id != previousID {
+                    idRemap[previousID] = merged.id
+                }
+                if incomingPortableKey != merged.id {
+                    idRemap[incomingPortableKey] = merged.id
+                }
+                summary.notesMerged += 1
             } else {
                 restoredNotes.insert(incoming, at: 0)
-                summary.added += 1
+                summary.notesAdded += 1
             }
         }
 
@@ -2442,7 +2686,7 @@ final class DownloadCoordinator: ObservableObject {
             if let index = restoredTasks.firstIndex(where: { BackupEntry.identity(of: $0) == identity }) {
                 let local = restoredTasks[index]
                 if jobs[local.id] != nil || pendingAdmissions.contains(local.id) || [.downloading, .queued, .waitingForUser].contains(local.status) {
-                    summary.skipped += 1
+                    summary.tasksSkipped += 1
                     continue
                 }
                 // Keep local progress, originals, destination grants and retry
@@ -2460,7 +2704,7 @@ final class DownloadCoordinator: ObservableObject {
                 merged.historyHidden = nil
                 merged.libraryHidden = nil
                 restoredTasks[index] = merged
-                summary.merged += 1
+                summary.tasksMerged += 1
             } else {
                 var record = entry.record
                 record.id = UUID()
@@ -2468,29 +2712,37 @@ final class DownloadCoordinator: ObservableObject {
                 record.historyHidden = nil
                 record.libraryHidden = nil
                 restoredTasks.insert(record, at: 0)
-                summary.added += 1
+                summary.tasksAdded += 1
             }
         }
 
+        let resolvedRemap = Self.resolveTransitiveIDRemap(idRemap)
         let importedNoteIDs = Set(document.notes.map { BackupEntry.portableNoteKey($0.id) })
         let importedTaskIDs = Set(document.tasks.map { BackupEntry.identity(of: $0.record) })
         for index in restoredTasks.indices {
+            if let key = restoredTasks[index].noteKey, let remapped = resolvedRemap[key], remapped != key {
+                restoredTasks[index].noteKey = remapped
+            }
             let task = restoredTasks[index]
             guard let projected = storedNote(from: task), !activeNoteIDs.contains(BackupEntry.portableNoteKey(projected.id)) else { continue }
-            if importedNoteIDs.contains(BackupEntry.portableNoteKey(projected.id)), let note = restoredNotes.first(where: {
-                BackupEntry.portableNoteKey($0.id) == BackupEntry.portableNoteKey(projected.id)
-            }) {
+            let projectedPortable = BackupEntry.portableNoteKey(projected.id)
+            let matchedNoteIndex = Self.matchingNoteIndex(for: projected, in: restoredNotes)
+                ?? restoredNotes.firstIndex(where: { BackupEntry.portableNoteKey($0.id) == projectedPortable })
+            if importedNoteIDs.contains(projectedPortable) || resolvedRemap[projectedPortable] != nil,
+               let noteIndex = matchedNoteIndex {
+                let note = restoredNotes[noteIndex]
                 // Later history cleanup must not project an older task body back
                 // over a note that was just restored.
                 restoredTasks[index].title = note.title
                 restoredTasks[index].noteText = note.body
+                restoredTasks[index].noteKey = note.id
                 if let resolved = task.resolvedNote {
                     restoredTasks[index].resolvedNote = ResolvedNote(noteID: resolved.noteID, canonicalURL: resolved.canonicalURL,
                         title: note.title, body: note.body, metadata: note.metadata, media: resolved.media)
                 }
             } else if importedTaskIDs.contains(BackupEntry.identity(of: task)) {
                 // Version 1 backups carry their note inside the task record.
-                if let noteIndex = restoredNotes.firstIndex(where: { $0.id == projected.id }) {
+                if let noteIndex = matchedNoteIndex {
                     var note = restoredNotes[noteIndex]
                     if !projected.title.isEmpty { note.title = projected.title }
                     if !projected.body.isEmpty { note.body = projected.body }
@@ -2505,7 +2757,7 @@ final class DownloadCoordinator: ObservableObject {
         let savedNotes = restoredNotes != originalNotes
         if savedNotes {
             try await noteStore.save(restoredNotes)
-            notes = Self.reconcileRestore(original: originalNotes, restored: restoredNotes, current: notes)
+            notes = Self.reconcileRestore(original: originalNotes, restored: restoredNotes, current: notes, remappedIDs: resolvedRemap)
             noteRevision += 1
             if notes == restoredNotes { savedNoteRevision = noteRevision }
             bumpLibraryRevision()
@@ -2518,13 +2770,20 @@ final class DownloadCoordinator: ObservableObject {
             throw error
         }
         tasks = Self.reconcileRestore(original: originalTasks, restored: restoredTasks, current: tasks)
-        return summary
+        return (summary, resolvedRemap)
     }
 
     // Apply preferences only after both durable stores accepted the restore.
-    private func applyLibraryBackupPreferences(_ document: BackupDocument) {
+    private func applyLibraryBackupPreferences(_ document: BackupDocument, idRemap: [String: String]) {
+        if !idRemap.isEmpty {
+            remapLibraryNoteIDs(idRemap)
+        }
         let localIDs = Dictionary(notes.map { (BackupEntry.portableNoteKey($0.id), $0.id) }, uniquingKeysWith: { first, _ in first })
-        func localID(_ id: String) -> String { localIDs[BackupEntry.portableNoteKey(id)] ?? BackupEntry.portableNoteKey(id) }
+        func localID(_ id: String) -> String {
+            let portable = BackupEntry.portableNoteKey(id)
+            if let mapped = idRemap[portable] ?? idRemap[id] { return mapped }
+            return localIDs[portable] ?? portable
+        }
         for collection in document.collections {
             let members = Set(collection.noteIDs.map(localID))
             if let index = collections.firstIndex(where: { $0.id == collection.id }) {
@@ -2535,9 +2794,25 @@ final class DownloadCoordinator: ObservableObject {
                 collections.append(mapped)
             }
         }
-        likedNotes.formUnion(document.likedNotes.map(localID))
-        bookmarkedNotes.formUnion(document.bookmarkedNotes.map(localID))
+        let importedLikes = document.likedNotes.map(localID)
+        let importedBookmarks = document.bookmarkedNotes.map(localID)
+        likedNotes.formUnion(importedLikes)
+        // Unified favorites: fold legacy bookmarks into likedNotes while keeping
+        // bookmarkedNotes populated for backward compatibility.
+        likedNotes.formUnion(importedBookmarks)
+        bookmarkedNotes.formUnion(importedBookmarks)
         for (key, value) in document.authorRemarks { authorRemarks[key] = value }
+
+        if let importedHidden = document.hiddenMediaIDs {
+            let valid = importedHidden.filter { !$0.isEmpty && !$0.hasPrefix("file:") }
+            if !valid.isEmpty {
+                hiddenMediaIDs.formUnion(valid)
+                settings.defaults.set(Array(hiddenMediaIDs).sorted(), forKey: "library.hidden_media_ids")
+            }
+        }
+        if let sortRaw = document.sortOrder, NoteSortOrder(rawValue: sortRaw) != nil {
+            settings.defaults.set(sortRaw, forKey: "library.sortOrder")
+        }
 
         if let settings = document.settings {
             applyBackupSettings(settings)
@@ -2548,12 +2823,26 @@ final class DownloadCoordinator: ObservableObject {
 
     /// Changes made while disk I/O suspends win over the older restore snapshot.
     /// Newly created and deleted items also keep their current state.
-    private static func reconcileRestore<Item: Identifiable & Equatable>(original: [Item], restored: [Item], current: [Item]) -> [Item] {
+    private static func reconcileRestore<Item: Identifiable & Equatable>(
+        original: [Item],
+        restored: [Item],
+        current: [Item],
+        remappedIDs: [Item.ID: Item.ID] = [:]
+    ) -> [Item] {
         let before = Dictionary(original.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let after = Dictionary(restored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let present = Set(current.map(\.id))
         let additions = restored.filter { before[$0.id] == nil && !present.contains($0.id) }
-        return additions + current.map { item in before[item.id] == item ? (after[item.id] ?? item) : item }
+        let kept = current.compactMap { item -> Item? in
+            if before[item.id] == item {
+                if let replacementID = remappedIDs[item.id], after[replacementID] != nil {
+                    return nil
+                }
+                return after[item.id] ?? item
+            }
+            return item
+        }
+        return additions + kept
     }
 
     private static func nonEmptyTrimmed(_ value: String?) -> String? {
@@ -2561,6 +2850,14 @@ final class DownloadCoordinator: ObservableObject {
             return nil
         }
         return trimmed
+    }
+
+    private static func storedAuthorKey(for note: StoredNote) -> String? {
+        if let uid = nonEmptyTrimmed(note.metadata.userId) { return uid }
+        guard let name = nonEmptyTrimmed(note.metadata.userName),
+              name != L10n.text("feed.author.unknown"),
+              name != L10n.text("feed.author.saved") else { return nil }
+        return name
     }
 
     private static func preferredString(_ incoming: String?, fallback local: String?) -> String? {
@@ -2617,7 +2914,13 @@ final class DownloadCoordinator: ObservableObject {
                   $0.status == .queued && !pendingAdmissions.contains($0.id) && !deletingTaskIDs.contains($0.id)
               }) else { return }
         let id = task.id
+        let drainToken = injectedSession == nil ? BackgroundTransfers.shared.beginBackgroundDrain() : nil
         jobs[id] = Task { [weak self] in
+            defer {
+                if let drainToken {
+                    BackgroundTransfers.shared.endBackgroundDrain(drainToken)
+                }
+            }
             guard let self else { return }
             await self.run(taskID: id)
             self.componentProgress[id] = nil
@@ -2649,7 +2952,13 @@ final class DownloadCoordinator: ObservableObject {
     }
 
     private func run(taskID: UUID) async {
-        guard let task = task(for: taskID) else { return }
+        guard task(for: taskID) != nil else { return }
+        if injectedSession == nil {
+            await WebSession.shared.ensureSynchronized()
+        }
+        guard !Task.isCancelled, !deletingTaskIDs.contains(taskID),
+              let task = task(for: taskID),
+              task.status == .queued || task.status == .downloading else { return }
         let taskDownloader = downloader(for: task)
         update(taskID) { record in
             record.status = .downloading
@@ -2658,9 +2967,17 @@ final class DownloadCoordinator: ObservableObject {
         }
         do {
             let note: ResolvedNote
-            if let resolved = task.resolvedNote { note = resolved }
-            else { note = try await taskDownloader.resolveNote(from: task.normalizedURL,
-                                                              naming: namingContext(for: task, policy: task.policy ?? settings.policy)) }
+            let usedExistingNote: Bool
+            let hasUsableResolvedNote = task.resolvedNote != nil
+                && !(task.mediaCount > 0 && task.resolvedNote?.media.isEmpty == true)
+            if hasUsableResolvedNote, let resolved = task.resolvedNote {
+                note = resolved
+                usedExistingNote = true
+            } else {
+                note = try await taskDownloader.resolveNote(from: task.normalizedURL,
+                                                            naming: namingContext(for: task, policy: task.policy ?? settings.policy))
+                usedExistingNote = false
+            }
             try Task.checkCancellation()
             update(taskID) { record in
                 record.resolvedNote = note
@@ -2735,7 +3052,71 @@ final class DownloadCoordinator: ObservableObject {
                 return
             }
             update(taskID) { $0.phase = TaskPhase.transferring.rawValue }
-            try await downloadAndSave(media, taskID: taskID, taskDownloader: taskDownloader)
+            var finalMedia = media
+            var outcome = try await downloadAndSave(
+                finalMedia,
+                taskID: taskID,
+                taskDownloader: taskDownloader,
+                allowDeferredCaptions: usedExistingNote
+            )
+            if usedExistingNote, outcome.hadDownloadFailure, outcome.failed > 0 {
+                try Task.checkCancellation()
+                let latestTask = self.task(for: taskID) ?? task
+                if let refreshed = try? await taskDownloader.resolveNote(
+                    from: latestTask.normalizedURL,
+                    naming: namingContext(for: latestTask, policy: policy)
+                ), !refreshed.media.isEmpty {
+                    try Task.checkCancellation()
+                    let refreshedSelected = refreshed.media.filter { item in
+                        if let explicit = latestTask.selectedMediaIDs ?? latestTask.submittedMediaIDs {
+                            return explicit.contains(item.stableID)
+                        }
+                        return policy.includes(item)
+                    }
+                    let refreshedMedia = refreshedSelected.map {
+                        $0.applying(policy, variantID: latestTask.selectedVariants?[$0.stableID])
+                    }
+                    if !refreshedMedia.isEmpty {
+                        update(taskID) { record in
+                            record.resolvedNote = refreshed
+                            record.mediaCount = refreshedMedia.count
+                            if record.title.isEmpty { record.title = refreshed.title }
+                            if record.noteText.isEmpty { record.noteText = refreshed.body }
+                            var results = record.resourceResults ?? [:]
+                            for item in refreshedMedia {
+                                if results[item.stableID]?.state == .failed {
+                                    var entry = results[item.stableID] ?? ResourceResult()
+                                    entry.state = .queued
+                                    entry.error = nil
+                                    entry.received = 0
+                                    entry.expected = 0
+                                    entry.speed = 0
+                                    results[item.stableID] = entry
+                                } else if results[item.stableID] == nil {
+                                    results[item.stableID] = ResourceResult(state: .queued)
+                                }
+                            }
+                            record.resourceResults = results
+                        }
+                        syncNote(for: taskID)
+                        finalMedia = refreshedMedia
+                        outcome = try await downloadAndSave(
+                            finalMedia,
+                            taskID: taskID,
+                            taskDownloader: taskDownloader,
+                            allowDeferredCaptions: false
+                        )
+                    }
+                }
+                if !outcome.archivedCaptions,
+                   (policy.destination == .files || policy.destination == .both),
+                   policy.captionFormat != .none,
+                   let latestNote = self.task(for: taskID)?.resolvedNote {
+                    await archiveCaptionsIfPossible(note: latestNote, taskID: taskID, policy: policy)
+                }
+            }
+            try Task.checkCancellation()
+            finish(taskID: taskID, expected: finalMedia.count, saved: outcome.saved, failed: outcome.failed)
         } catch is CancellationError {
             // Pause/delete set the final state before cancellation. Persist any
             // media already saved before cancellation so the note never splits
@@ -2904,7 +3285,28 @@ final class DownloadCoordinator: ObservableObject {
     private func recordAsset(file: URL, isVideo: Bool, key: String, taskID: UUID, paired: URL? = nil,
                              originalName: String? = nil, files: [String] = [],
                              reusedFiles: [String] = []) async throws {
-        if task(for: taskID)?.mediaAssets.contains(where: { $0.sourceMediaID == key }) == true { return }
+        if task(for: taskID)?.mediaAssets.contains(where: { $0.sourceMediaID == key }) == true {
+            if !files.isEmpty || !reusedFiles.isEmpty {
+                update(taskID) { task in
+                    guard let index = task.mediaAssets.firstIndex(where: { $0.sourceMediaID == key }) else { return }
+                    if !files.isEmpty {
+                        var merged = task.mediaAssets[index].filesPaths ?? []
+                        for path in files where !merged.contains(path) { merged.append(path) }
+                        task.mediaAssets[index].filesPaths = merged
+                        if task.mediaAssets[index].localIdentifier.hasPrefix("file:") {
+                            task.mediaAssets[index].localIdentifier = "file:" + merged.joined(separator: "\n")
+                        }
+                    }
+                    if !reusedFiles.isEmpty {
+                        var reused = Set(task.mediaAssets[index].reusedFilesPaths ?? [])
+                        reused.formUnion(reusedFiles)
+                        task.mediaAssets[index].reusedFilesPaths = Array(reused).sorted()
+                    }
+                }
+                syncNote(for: taskID, refreshContent: false)
+            }
+            return
+        }
         let metadata = await MediaFileMetadata.read(url: file, isVideo: isVideo)
         let stagedName = file.lastPathComponent
         let fileName = originalName ?? (UUID(uuidString: String(stagedName.prefix(36))) != nil && stagedName.dropFirst(36).first == "_"
@@ -2962,9 +3364,8 @@ final class DownloadCoordinator: ObservableObject {
     private func attachArchivedPaths(_ paths: [String], reusedPaths: [String] = [], key: String, taskID: UUID) {
         guard !paths.isEmpty else { return }
         update(taskID) { task in
-            guard let index = task.mediaAssets.firstIndex(where: {
-                $0.sourceMediaID == key || $0.sourceMediaID == key + ":still"
-            }) else { return }
+            guard let index = task.mediaAssets.firstIndex(where: { $0.sourceMediaID == key })
+                ?? task.mediaAssets.firstIndex(where: { $0.sourceMediaID == key + ":still" }) else { return }
             var merged = task.mediaAssets[index].filesPaths ?? []
             for path in paths where !merged.contains(path) { merged.append(path) }
             task.mediaAssets[index].filesPaths = merged
@@ -2980,7 +3381,36 @@ final class DownloadCoordinator: ObservableObject {
         syncNote(for: taskID, refreshContent: false)
     }
 
-    private func downloadAndSave(_ media: [RemoteMedia], taskID: UUID, taskDownloader: XHSDownloader) async throws {
+    private func archiveCaptionsIfPossible(note: ResolvedNote, taskID: UUID, policy: DownloadPolicy) async {
+        guard policy.filesBookmark != nil else { return }
+        do {
+            let directory = try await FileArchiver.shared.prepare(note: note, policy: policy)
+            do {
+                let captions = try await FileArchiver.shared.archiveCaptions(note: note, in: directory, policy: policy)
+                await FileArchiver.shared.release(directory)
+                if !captions.written.isEmpty {
+                    update(taskID) { record in
+                        record.archiveTextPaths = captions.written
+                        if !captions.reused.isEmpty {
+                            record.reusedArchiveTextPaths = Array(Set((record.reusedArchiveTextPaths ?? []) + captions.reused)).sorted()
+                        }
+                    }
+                }
+            } catch {
+                await FileArchiver.shared.release(directory)
+                throw error
+            }
+        } catch {
+            update(taskID) { $0.errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func downloadAndSave(
+        _ media: [RemoteMedia],
+        taskID: UUID,
+        taskDownloader: XHSDownloader,
+        allowDeferredCaptions: Bool
+    ) async throws -> (saved: Int, failed: Int, hadDownloadFailure: Bool, archivedCaptions: Bool) {
         let record = task(for: taskID)
         let policy = record?.policy ?? settings.policy
         let mode = record?.livePhotoMode ?? ((record?.livePhotoEnabled ?? settings.createLivePhotos) ? .merged : .separate)
@@ -3005,14 +3435,17 @@ final class DownloadCoordinator: ObservableObject {
             }
         }
 
-        var counts: (saved: Int, failed: Int)
+        let counts: (saved: Int, failed: Int, hadDownloadFailure: Bool)
+        var archivedCaptions = false
         do {
             counts = try await transfer(media, taskID: taskID, policy: policy, mode: mode,
                                         wantsPhotos: wantsPhotos, wantsFiles: wantsFiles,
                                         archive: archiveDirectory, archiveError: archiveError,
                                         taskDownloader: taskDownloader)
-            if wantsFiles, let archiveDirectory, let note = record?.resolvedNote,
+            let willDeferCaptions = allowDeferredCaptions && counts.hadDownloadFailure && counts.failed > 0
+            if !willDeferCaptions, wantsFiles, let archiveDirectory, let note = record?.resolvedNote,
                policy.captionFormat != .none {
+                archivedCaptions = true
                 do {
                     let captions = try await FileArchiver.shared.archiveCaptions(note: note, in: archiveDirectory, policy: policy)
                     if !captions.written.isEmpty {
@@ -3034,8 +3467,7 @@ final class DownloadCoordinator: ObservableObject {
             throw error
         }
         if let archiveDirectory { await FileArchiver.shared.release(archiveDirectory) }
-        try Task.checkCancellation()
-        finish(taskID: taskID, expected: media.count, saved: counts.saved, failed: counts.failed)
+        return (counts.saved, counts.failed, counts.hadDownloadFailure, archivedCaptions)
     }
 
     private func transfer(
@@ -3048,10 +3480,11 @@ final class DownloadCoordinator: ObservableObject {
         archive: FileArchiver.ResolvedDirectory?,
         archiveError: Error?,
         taskDownloader: XHSDownloader
-    ) async throws -> (saved: Int, failed: Int) {
+    ) async throws -> (saved: Int, failed: Int, hadDownloadFailure: Bool) {
         var completed = Set(task(for: taskID)?.completedMediaIDs ?? [])
         var failed = 0
         var saved = media.filter { completed.contains($0.stableID) }.count
+        var hadDownloadFailure = false
         for start in stride(from: 0, to: media.count, by: 4) {
             let batch = Array(media.enumerated()).dropFirst(start).prefix(4)
             let errors = await withTaskGroup(of: (String, Error?).self, returning: [String: Error].self) { group in
@@ -3080,20 +3513,28 @@ final class DownloadCoordinator: ObservableObject {
                 try Task.checkCancellation()
                 if completed.contains(item.stableID) { continue }
                 do {
-                    if let error = errors[item.stableID] { throw error }
-                    let photo = try await stagedFile(item, taskID: taskID, key: item.stableID,
-                                                     progressKey: item.stableID, activeDownloader: taskDownloader)
-                    try Task.checkCancellation()
                     // A Live Photo keeps its motion component under one stable
                     // key so a resumed task can reuse the staged file.
                     let motionKey = item.stableID + ":motion"
+                    let photo: URL
                     var motion: URL?
-                    if item.type == .livePhoto, mode != .still, let videoURL = item.pairedVideoURLs.first {
-                        let video = RemoteMedia(stableID: motionKey, url: videoURL, type: .video,
-                            fileBaseName: item.fileBaseName + "_motion", originalURLString: videoURL.absoluteString,
-                            candidates: item.pairedVideoURLs)
-                        motion = try await stagedFile(video, taskID: taskID, key: motionKey,
-                                                      progressKey: item.stableID, activeDownloader: taskDownloader)
+                    do {
+                        if let error = errors[item.stableID] { throw error }
+                        photo = try await stagedFile(item, taskID: taskID, key: item.stableID,
+                                                     progressKey: item.stableID, activeDownloader: taskDownloader)
+                        try Task.checkCancellation()
+                        if item.type == .livePhoto, mode != .still, let videoURL = item.pairedVideoURLs.first {
+                            let video = RemoteMedia(stableID: motionKey, url: videoURL, type: .video,
+                                fileBaseName: item.fileBaseName + "_motion", originalURLString: videoURL.absoluteString,
+                                candidates: item.pairedVideoURLs)
+                            motion = try await stagedFile(video, taskID: taskID, key: motionKey,
+                                                          progressKey: item.stableID, activeDownloader: taskDownloader)
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        hadDownloadFailure = true
+                        throw error
                     }
 
                     // Files and Photos are independent destinations. Each one is
@@ -3115,7 +3556,8 @@ final class DownloadCoordinator: ObservableObject {
                         && (!mergeRequired || mergeAlreadyDone)
                     let expectedCount = (motion != nil) ? 2 : 1
                     let existingPaths = previous?.files?.allReferences ?? []
-                    let existingOnDisk = existingPaths.allSatisfy { FileManager.default.fileExists(atPath: $0) }
+                    let survivingExistingPaths = existingPaths.filter { FileManager.default.fileExists(atPath: $0) }
+                    let existingOnDisk = survivingExistingPaths.count == existingPaths.count
                     let filesAlreadyComplete = previous?.files?.isSettled == true
                         && existingPaths.count >= expectedCount
                         && (archive == nil || existingOnDisk)
@@ -3129,12 +3571,12 @@ final class DownloadCoordinator: ObservableObject {
                     } else if previous?.files?.isSettled == true,
                               let archive,
                               let motion,
-                              existingPaths.count == 1,
-                              FileManager.default.fileExists(atPath: existingPaths[0]) {
-                        // Legacy single-path Live Photo healing: keep the existing
-                        // still untouched (avoiding `_2` duplicates) and archive
-                        // only the missing motion component.
-                        let stillPath = existingPaths[0]
+                              survivingExistingPaths.count == 1,
+                              !MediaFileValidator.isVideoFile(URL(fileURLWithPath: survivingExistingPaths[0])) {
+                        // Legacy single-path or missing-motion Live Photo healing:
+                        // keep the surviving still untouched (avoiding `_2` duplicates)
+                        // and archive only the missing motion component.
+                        let stillPath = survivingExistingPaths[0]
                         let entries = [FileArchiver.Entry(file: motion, baseName: item.fileBaseName + "_motion",
                                                           key: motionKey)]
                         let result = try await FileArchiver.shared.archive(entries: entries, in: archive, policy: policy)
@@ -3228,7 +3670,16 @@ final class DownloadCoordinator: ObservableObject {
                     // paths to the media record the Photos half created earlier.
                     if wantsPhotos, photosAlreadySaved, !archived.isEmpty,
                        filesResult.state == .saved || filesResult.state == .skipped {
-                        attachArchivedPaths(archived, reusedPaths: reusedArchived, key: item.stableID, taskID: taskID)
+                        if item.type == .livePhoto, mode == .separate, motion != nil {
+                            let stillArchived = archived.first.map { [$0] } ?? []
+                            let motionArchived = archived.count > 1 ? Array(archived.dropFirst()) : []
+                            let stillReused = reusedArchived.filter { stillArchived.contains($0) }
+                            let motionReused = reusedArchived.filter { motionArchived.contains($0) }
+                            attachArchivedPaths(stillArchived, reusedPaths: stillReused, key: item.stableID + ":still", taskID: taskID)
+                            attachArchivedPaths(motionArchived, reusedPaths: motionReused, key: motionKey, taskID: taskID)
+                        } else {
+                            attachArchivedPaths(archived, reusedPaths: reusedArchived, key: item.stableID, taskID: taskID)
+                        }
                     }
 
                     // Files-only saves still need a media record, otherwise the
@@ -3316,7 +3767,7 @@ final class DownloadCoordinator: ObservableObject {
                 }
             }
         }
-        return (saved, failed)
+        return (saved, failed, hadDownloadFailure)
     }
 
     /// Photos import keeps the Live Photo pairing contract. It reports what
@@ -3349,6 +3800,35 @@ final class DownloadCoordinator: ObservableObject {
                                       paired: pair.video,
                                       originalName: item.fileBaseName + "." + pair.photo.pathExtension,
                                       files: archived, reusedFiles: reusedArchived)
+                // Remove any prior `:still` / `:motion` fallback records from an
+                // earlier failed merge attempt so the merged Live Photo replaces them.
+                let fallbackKeys: Set<String> = [item.stableID + ":still", motionKey]
+                var removedFallback = false
+                update(taskID) { task in
+                    let before = task.mediaAssets.count
+                    task.mediaAssets.removeAll { asset in
+                        guard let src = asset.sourceMediaID else { return false }
+                        return fallbackKeys.contains(src)
+                    }
+                    if task.mediaAssets.count != before { removedFallback = true }
+                }
+                if let currentTask = task(for: taskID),
+                   let projected = storedNote(from: currentTask),
+                   let noteIndex = Self.matchingNoteIndex(for: projected, in: notes) {
+                    let before = notes[noteIndex].mediaAssets.count
+                    notes[noteIndex].mediaAssets.removeAll { asset in
+                        guard let src = asset.sourceMediaID else { return false }
+                        return fallbackKeys.contains(src)
+                    }
+                    if notes[noteIndex].mediaAssets.count != before {
+                        notes[noteIndex].updatedAt = Date()
+                        removedFallback = true
+                    }
+                }
+                if removedFallback {
+                    bumpLibraryRevision()
+                    persistNotes()
+                }
                 return .merged
             } catch is CancellationError { throw CancellationError() }
             catch {

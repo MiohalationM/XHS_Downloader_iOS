@@ -152,53 +152,66 @@ final class XHSDownloader {
         var lastError: Error = XHSDownloaderError.requestFailed
         for candidate in media.candidates {
             try Task.checkCancellation()
-            do {
-                var request = URLRequest(url: candidate)
-                request.timeoutInterval = min(180, max(5, policy.timeout))
-                request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-                request.setValue("https://www.xiaohongshu.com/", forHTTPHeaderField: "Referer")
-                request.setValue("*/*", forHTTPHeaderField: "Accept")
-                let temporary: URL
-                let response: URLResponse
-                // Background transfers cannot carry a proxy configuration, so a
-                // proxied media request is deliberately sent through the regular
-                // session rather than silently bypassing the user's proxy.
-                let proxyConfigured = !policy.proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let useBackground = allowsBackgroundTransfers && transferIdentity != nil
-                    && BackgroundTransfers.shared.supportsProxy(policy.proxyMedia && proxyConfigured)
-                if useBackground, let transferIdentity {
-                    (temporary, response) = try await BackgroundTransfers.shared.download(request, identity: transferIdentity, progress: progress)
-                } else { (temporary, response) = try await mediaSession.download(for: request) }
-                defer {
-                    try? FileManager.default.removeItem(at: temporary)
-                    if transferIdentity != nil {
-                        try? FileManager.default.removeItem(at: temporary.deletingPathExtension().appendingPathExtension("response"))
-                    }
-                }
+            // Background transfers cannot carry a proxy configuration, so a
+            // proxied media request is deliberately sent through the regular
+            // session rather than silently bypassing the user's proxy.
+            let proxyConfigured = !policy.proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let useBackground = allowsBackgroundTransfers && transferIdentity != nil
+                && BackgroundTransfers.shared.supportsProxy(policy.proxyMedia && proxyConfigured)
+            let canRetryWithoutResume = useBackground && transferIdentity.map {
+                BackgroundTransfers.shared.hasResumeData(identity: $0, url: candidate)
+            } == true
+            for attempt in 0...(canRetryWithoutResume ? 1 : 0) {
                 try Task.checkCancellation()
-                let ext = try await MediaFileValidator.validate(temporary, response: response, isVideo: media.isVideo)
-                var directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("Transfers", isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                var values = URLResourceValues()
-                values.isExcludedFromBackup = true
-                try? directory.setResourceValues(values)
-                let destination = directory.appendingPathComponent("\(UUID().uuidString)_\(media.fileBaseName).\(ext)")
+                let useResumeData = (attempt == 0)
                 do {
-                    try FileManager.default.moveItem(at: temporary, to: destination)
-                } catch {
-                    // Local filesystem failures (e.g. ENAMETOOLONG / out of space)
-                    // cannot be fixed by re-downloading every CDN candidate.
+                    var request = URLRequest(url: candidate)
+                    request.timeoutInterval = min(180, max(5, policy.timeout))
+                    request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                    request.setValue("https://www.xiaohongshu.com/", forHTTPHeaderField: "Referer")
+                    request.setValue("*/*", forHTTPHeaderField: "Accept")
+                    let temporary: URL
+                    let response: URLResponse
+                    if useBackground, let transferIdentity {
+                        (temporary, response) = try await BackgroundTransfers.shared.download(
+                            request, identity: transferIdentity, useResumeData: useResumeData, progress: progress)
+                    } else { (temporary, response) = try await mediaSession.download(for: request) }
+                    defer {
+                        try? FileManager.default.removeItem(at: temporary)
+                        if transferIdentity != nil {
+                            try? FileManager.default.removeItem(at: temporary.deletingPathExtension().appendingPathExtension("response"))
+                        }
+                    }
+                    try Task.checkCancellation()
+                    let ext = try await MediaFileValidator.validate(temporary, response: response, isVideo: media.isVideo)
+                    var directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("Transfers", isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    var values = URLResourceValues()
+                    values.isExcludedFromBackup = true
+                    try? directory.setResourceValues(values)
+                    let destination = directory.appendingPathComponent("\(UUID().uuidString)_\(media.fileBaseName).\(ext)")
+                    do {
+                        try FileManager.default.moveItem(at: temporary, to: destination)
+                    } catch {
+                        // Local filesystem failures (e.g. ENAMETOOLONG / out of space)
+                        // cannot be fixed by re-downloading every CDN candidate.
+                        throw error
+                    }
+                    return destination
+                } catch is CancellationError { throw CancellationError() }
+                catch let error as NSError where error.domain == NSCocoaErrorDomain || error.domain == NSPOSIXErrorDomain {
                     throw error
                 }
-                return destination
-            } catch is CancellationError { throw CancellationError() }
-            catch let error as NSError where error.domain == NSCocoaErrorDomain || error.domain == NSPOSIXErrorDomain {
-                throw error
-            }
-            catch {
-                if Task.isCancelled { throw CancellationError() }
-                lastError = error
+                catch {
+                    if Task.isCancelled { throw CancellationError() }
+                    lastError = error
+                    if attempt == 0 && canRetryWithoutResume, let transferIdentity {
+                        BackgroundTransfers.shared.clearArtifacts(identity: transferIdentity, url: candidate)
+                        continue
+                    }
+                    break
+                }
             }
         }
         throw lastError
@@ -326,22 +339,80 @@ extension XHSDownloader {
         request.timeoutInterval = min(180, max(5, policy.timeout))
         applySessionCookies(to: &request)
         try await pacer.wait(interval: policy.requestInterval)
-        let delegate = SafeRedirectDelegate(stopAtTrustedNote: true)
-        do {
-            let (_, response) = try await session.data(for: request, delegate: delegate)
-            return delegate.capturedURL ?? response.url
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as ProxyConfigurationError {
-            throw error
-        } catch {
-            if Task.isCancelled { throw CancellationError() }
-            if let captured = delegate.capturedURL { return captured }
-            return nil
+        let maxRetries = max(0, min(10, policy.retries))
+        for attempt in 0...maxRetries {
+            try Task.checkCancellation()
+            let delegate = SafeRedirectDelegate(stopAtTrustedNote: true)
+            do {
+                let (_, response) = try await session.data(for: request, delegate: delegate)
+                if let captured = delegate.capturedURL {
+                    return captured
+                }
+                if let http = response as? HTTPURLResponse {
+                    if [429, 500, 502, 503, 504].contains(http.statusCode) {
+                        if attempt < maxRetries {
+                            let delay = min(120, max(1, Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? Double(attempt + 1) * 2))
+                            try await Task.sleep(for: .seconds(delay))
+                            continue
+                        }
+                        throw XHSDownloaderError.requestFailed
+                    }
+                    if http.statusCode >= 400 {
+                        throw XHSDownloaderError.requestFailed
+                    }
+                }
+                return response.url
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as ProxyConfigurationError {
+                throw error
+            } catch let error as XHSDownloaderError {
+                throw error
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if let captured = delegate.capturedURL { return captured }
+                if attempt < maxRetries {
+                    try await Task.sleep(for: .seconds(Double(attempt + 1)))
+                    continue
+                }
+                throw error
+            }
         }
+        throw XHSDownloaderError.requestFailed
     }
 
-    private func applySessionCookies(to request: inout URLRequest) {
+    static func mergedCookieHeader(webCookieHeader: String, manualCookieHeader: String) -> String {
+        var order: [String] = []
+        var values: [String: String] = [:]
+
+        func absorb(_ header: String) {
+            let normalized = header
+                .replacingOccurrences(of: "\r", with: ";")
+                .replacingOccurrences(of: "\n", with: ";")
+            for rawPair in normalized.split(separator: ";") {
+                let pair = rawPair.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !pair.isEmpty,
+                      !pair.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                      let equals = pair.firstIndex(of: "=") else { continue }
+                let name = String(pair[..<equals]).trimmingCharacters(in: .whitespaces)
+                let value = String(pair[pair.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty, !name.contains(where: \.isWhitespace) else { continue }
+                if values[name] == nil {
+                    order.append(name)
+                }
+                values[name] = value
+            }
+        }
+
+        absorb(webCookieHeader)
+        absorb(manualCookieHeader)
+        return order.compactMap { name in
+            guard let value = values[name] else { return nil }
+            return "\(name)=\(value)"
+        }.joined(separator: "; ")
+    }
+
+    func applySessionCookies(to request: inout URLRequest) {
         request.httpShouldHandleCookies = false
         guard policy.useWebSession,
               let url = request.url,
@@ -351,7 +422,7 @@ extension XHSDownloader {
         let base = host.contains("rednote") ? "www.rednote.com" : "www.xiaohongshu.com"
         let manual = SessionVault.cookie(base)
         let web = HTTPCookie.requestHeaderFields(with: HTTPCookieStorage.shared.cookies(for: url) ?? [])["Cookie"] ?? ""
-        let combined = [web, manual].filter { !$0.isEmpty }.joined(separator: "; ")
+        let combined = Self.mergedCookieHeader(webCookieHeader: web, manualCookieHeader: manual)
         if !combined.isEmpty {
             request.setValue(combined, forHTTPHeaderField: "Cookie")
         }

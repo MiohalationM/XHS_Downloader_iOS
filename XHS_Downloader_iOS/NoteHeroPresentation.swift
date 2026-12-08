@@ -249,6 +249,19 @@ enum NoteHeroReturnPolicy {
     ) -> Bool {
         inMediaPager && canPageBackward && leadingDistance > leadingEdgeThreshold
     }
+
+    /// Any interactive `UIControl` (such as `UISlider` / video scrubbers inside
+    /// `AVPlayerViewController`) owns both horizontal and vertical drags so
+    /// scrubbing a timeline rightward never dismisses the reader.
+    @MainActor
+    static func shouldBlockDrag(for hitView: UIView?) -> Bool {
+        var current = hitView
+        while let view = current {
+            if view is UIControl { return true }
+            current = view.superview
+        }
+        return false
+    }
 }
 
 /// Decides which media item bridges seamlessly from `TaskDetailView`'s Files
@@ -555,6 +568,48 @@ enum NoteHeroFrameResolver {
             height: height
         )
     }
+
+    /// Validates a non-card (`MediaViewer`) source image frame against the
+    /// visible source viewport so multi-page dismisses never fly toward an
+    /// off-screen `TabView` page or scrolled-away thumbnail.
+    static func resolveMediaSourceImageFrame(
+        measuredImage: CGRect?,
+        viewport: CGRect?,
+        scrollBounds: CGRect,
+        imageSize: CGSize?,
+        fallback: CGRect
+    ) -> CGRect {
+        let visibleBounds = scrollBounds.isNull || scrollBounds.isEmpty ? fallback : scrollBounds
+        let activeViewport: CGRect?
+        if let viewport, !viewport.isEmpty, !viewport.isNull {
+            let clipped = viewport.intersection(visibleBounds)
+            activeViewport = (!clipped.isNull && clipped.width > 1 && clipped.height > 1) ? clipped : nil
+        } else {
+            activeViewport = nil
+        }
+        if let img = measuredImage, !img.isEmpty, !img.isNull {
+            if let activeViewport {
+                let overlap = img.intersection(activeViewport)
+                if !overlap.isNull && overlap.width > 1 && overlap.height > 1 {
+                    return img
+                }
+            } else if viewport == nil {
+                let overlap = img.intersection(visibleBounds)
+                if !overlap.isNull && overlap.width > 1 && overlap.height > 1 {
+                    return img
+                }
+            }
+        }
+        if let viewport, !viewport.isEmpty, !viewport.isNull, activeViewport != nil {
+            return resolveDestinationImageFrame(
+                measuredImage: nil,
+                viewport: viewport,
+                imageSize: imageSize,
+                fallback: fallback
+            )
+        }
+        return fallback
+    }
 }
 
 private final class NoteHeroAnchorView: UIView {
@@ -812,6 +867,9 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
         context.coordinator.parent = self
         context.coordinator.update()
     }
+    static func dismantleUIViewController(_ controller: NoteHeroPresenter, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
 
     final class Coordinator: NSObject, UIViewControllerTransitioningDelegate, UIGestureRecognizerDelegate {
         var parent: NoteHeroPresentation
@@ -820,39 +878,145 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
         private var interactive: NoteHeroInteraction?
         private var closing = false
         private var pendingClose = false
+        private var isTornDown = false
         private var retryPresentWorkItem: DispatchWorkItem?
+        private var retryPresentAttempts = 0
+        private var retryItemID: AnyHashable?
+        private var retryGeneration: UInt64 = 0
+        private static var maxRetryPresentAttempts: Int { 25 }
         private var displayedRevision: AnyHashable?
         private var scrollLock: NoteHeroScrollLock?
 
         init(_ parent: NoteHeroPresentation) { self.parent = parent }
 
+        private func cancelPendingRetry() {
+            retryGeneration &+= 1
+            retryPresentWorkItem?.cancel()
+            retryPresentWorkItem = nil
+            retryPresentAttempts = 0
+            retryItemID = nil
+        }
+
+        private static func resolvedUserInterfaceStyleOverride(from presenter: UIViewController) -> UIUserInterfaceStyle {
+            var vc: UIViewController? = presenter
+            while let current = vc {
+                if current.overrideUserInterfaceStyle != .unspecified {
+                    return current.overrideUserInterfaceStyle
+                }
+                if current.traitOverrides.contains(UITraitUserInterfaceStyle.self),
+                   current.traitOverrides.userInterfaceStyle != .unspecified {
+                    return current.traitOverrides.userInterfaceStyle
+                }
+                if let view = current.viewIfLoaded {
+                    if view.overrideUserInterfaceStyle != .unspecified {
+                        return view.overrideUserInterfaceStyle
+                    }
+                    if view.traitOverrides.contains(UITraitUserInterfaceStyle.self),
+                       view.traitOverrides.userInterfaceStyle != .unspecified {
+                        return view.traitOverrides.userInterfaceStyle
+                    }
+                }
+                vc = current.parent
+            }
+            var view: UIView? = presenter.viewIfLoaded
+            while let current = view {
+                if current.overrideUserInterfaceStyle != .unspecified {
+                    return current.overrideUserInterfaceStyle
+                }
+                if current.traitOverrides.contains(UITraitUserInterfaceStyle.self),
+                   current.traitOverrides.userInterfaceStyle != .unspecified {
+                    return current.traitOverrides.userInterfaceStyle
+                }
+                view = current.superview
+            }
+            let presenterStyle = presenter.traitCollection.userInterfaceStyle
+            let windowStyle = presenter.viewIfLoaded?.window?.traitCollection.userInterfaceStyle ?? .unspecified
+            if presenterStyle != .unspecified && presenterStyle != windowStyle {
+                return presenterStyle
+            }
+            return .unspecified
+        }
+
+        func teardown() {
+            isTornDown = true
+            cancelPendingRetry()
+            pendingClose = false
+            scrollLock?.restore()
+            scrollLock = nil
+            let activeHost = host
+            host = nil
+            interactive?.abortForTeardown()
+            interactive = nil
+            closing = false
+            parent.destination.resetFrames()
+            parent.source.setConcealed(card: nil, content: nil, header: false)
+            let activePresenter = presenter
+            presenter = nil
+            if let activeHost, !activeHost.isBeingPresented {
+                activeHost.transitioningDelegate = nil
+                if let presentingVC = activeHost.presentingViewController ?? activePresenter,
+                   presentingVC.presentedViewController != nil {
+                    presentingVC.dismiss(animated: false)
+                }
+            }
+        }
+
         func update() {
+            guard !isTornDown else { return }
+            if parent.item == nil {
+                cancelPendingRetry()
+            }
             guard let presenter, presenter.view.window != nil else { return }
             if let item = parent.item, host == nil {
+                let itemKey = AnyHashable(item.id)
+                if retryItemID != itemKey {
+                    cancelPendingRetry()
+                    retryItemID = itemKey
+                }
                 guard presenter.presentedViewController == nil,
                       !presenter.isBeingPresented,
                       !presenter.isBeingDismissed else {
                     // Wait for a dismissing context menu or sibling sheet
-                    // instead of letting UIKit drop the presentation and leave
-                    // stale host/header state behind.
+                    // instead of letting UIKit drop the presentation, but cap
+                    // retries so a stale selection cannot pop up minutes later
+                    // after closing an unrelated modal.
+                    guard retryPresentAttempts < Self.maxRetryPresentAttempts else {
+                        let failedGeneration = retryGeneration
+                        retryPresentWorkItem?.cancel()
+                        retryPresentWorkItem = nil
+                        retryPresentAttempts = 0
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, !self.isTornDown, self.host == nil,
+                                  self.retryGeneration == failedGeneration,
+                                  self.parent.item != nil else { return }
+                            self.retryItemID = nil
+                            self.parent.item = nil
+                        }
+                        return
+                    }
                     if retryPresentWorkItem == nil {
+                        retryPresentAttempts += 1
                         let retry = DispatchWorkItem { [weak self] in
-                            self?.retryPresentWorkItem = nil
-                            self?.update()
+                            guard let self, !self.isTornDown else { return }
+                            self.retryPresentWorkItem = nil
+                            self.update()
                         }
                         retryPresentWorkItem = retry
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: retry)
                     }
                     return
                 }
-                retryPresentWorkItem?.cancel()
-                retryPresentWorkItem = nil
+                cancelPendingRetry()
                 pendingClose = false
                 let isTextItem = (item.id as? String)?.hasPrefix("text:") == true
                 parent.destination.image = isTextItem ? nil : parent.preview(item)
+                let inheritedStyle: UIUserInterfaceStyle = parent.card
+                    ? Self.resolvedUserInterfaceStyleOverride(from: presenter)
+                    : .dark
                 let controller = NoteHeroHost(
                     rootView: parent.content(item, { [weak self] in self?.close() }),
-                    darkStatusBar: !parent.card
+                    darkStatusBar: !parent.card,
+                    userInterfaceStyleOverride: inheritedStyle
                 )
                 controller.view.backgroundColor = .clear
                 controller.view.traitOverrides.imageDynamicRange = .high
@@ -864,8 +1028,14 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
                 pan.maximumNumberOfTouches = 1
                 pan.delegate = self
                 controller.view.addGestureRecognizer(pan)
-                presenter.present(controller, animated: true) { [weak self] in
-                    guard let self else { return }
+                presenter.present(controller, animated: true) { [weak self, weak controller] in
+                    guard let self, !self.isTornDown else {
+                        if let controller, let presentingVC = controller.presentingViewController {
+                            controller.transitioningDelegate = nil
+                            presentingVC.dismiss(animated: false)
+                        }
+                        return
+                    }
                     if self.pendingClose {
                         self.pendingClose = false
                         self.close()
@@ -876,11 +1046,15 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
             } else if parent.item == nil, host != nil, !closing {
                 close()
             } else if let item = parent.item, let host, !closing, parent.card,
-                      !host.isBeingPresented, interactive == nil, displayedRevision != parent.contentRevision {
-                // Refresh author metadata on the reader. The image viewer owns
-                // its paging state for the duration of its presentation.
-                host.hosting.rootView = parent.content(item, { [weak self] in self?.close() })
-                displayedRevision = parent.contentRevision
+                      !host.isBeingPresented, interactive == nil {
+                let inheritedStyle = Self.resolvedUserInterfaceStyleOverride(from: presenter)
+                host.applyUserInterfaceStyleOverride(inheritedStyle)
+                if displayedRevision != parent.contentRevision {
+                    // Refresh author metadata on the reader. The image viewer owns
+                    // its paging state for the duration of its presentation.
+                    host.hosting.rootView = parent.content(item, { [weak self] in self?.close() })
+                    displayedRevision = parent.contentRevision
+                }
             }
         }
 
@@ -900,8 +1074,7 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
         }
 
         private func didClose() {
-            retryPresentWorkItem?.cancel()
-            retryPresentWorkItem = nil
+            cancelPendingRetry()
             pendingClose = false
             scrollLock?.restore()
             scrollLock = nil
@@ -909,6 +1082,7 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
             closing = false
             parent.destination.resetFrames()
             parent.source.setConcealed(card: nil, content: nil, header: false)
+            guard !isTornDown else { return }
             parent.item = nil
             parent.onDismiss()
         }
@@ -937,12 +1111,12 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
                 : nil
             let inMediaViewport = mediaViewport?.contains(startLocation) ?? false
             var touched = host.view.hitTest(startLocation, with: nil)
+            if NoteHeroReturnPolicy.shouldBlockDrag(for: touched) {
+                recordNoteHeroDiagnostic("drag blocked by control horizontal=\(horizontal) inMediaViewport=\(inMediaViewport)")
+                return false
+            }
             var touchedHorizontalScroll: UIScrollView?
             while let view = touched {
-                if !horizontal, view is UIControl {
-                    recordNoteHeroDiagnostic("drag blocked by control \(type(of: view))")
-                    return false
-                }
                 if let scroll = view as? UIScrollView {
                     if scroll.zoomScale > scroll.minimumZoomScale + 0.01 {
                         recordNoteHeroDiagnostic("drag blocked by zoom \(scroll.zoomScale) min \(scroll.minimumZoomScale) \(type(of: scroll))")
@@ -1040,21 +1214,24 @@ struct NoteHeroPresentation<Item: Identifiable, Content: View>: UIViewController
 
         func animationController(forPresented presented: UIViewController, presenting: UIViewController,
                                  source: UIViewController) -> (any UIViewControllerAnimatedTransitioning)? {
-            NoteHeroAnimator(opening: true, card: parent.card, source: parent.source,
-                             destination: parent.destination, foregroundHeader: parent.foregroundHeader,
-                             cardFooter: parent.cardFooter)
+            guard !isTornDown else { return nil }
+            return NoteHeroAnimator(opening: true, card: parent.card, source: parent.source,
+                                    destination: parent.destination, foregroundHeader: parent.foregroundHeader,
+                                    cardFooter: parent.cardFooter)
         }
         func presentationController(forPresented presented: UIViewController, presenting: UIViewController?,
                                     source: UIViewController) -> UIPresentationController? {
             NoteHeroPresentationController(presentedViewController: presented, presenting: presenting)
         }
         func animationController(forDismissed dismissed: UIViewController) -> (any UIViewControllerAnimatedTransitioning)? {
-            NoteHeroAnimator(opening: false, card: parent.card, source: parent.source,
-                             destination: parent.destination, foregroundHeader: parent.foregroundHeader,
-                             cardFooter: parent.cardFooter)
+            guard !isTornDown else { return nil }
+            return NoteHeroAnimator(opening: false, card: parent.card, source: parent.source,
+                                    destination: parent.destination, foregroundHeader: parent.foregroundHeader,
+                                    cardFooter: parent.cardFooter)
         }
         func interactionControllerForDismissal(using animator: any UIViewControllerAnimatedTransitioning)
             -> (any UIViewControllerInteractiveTransitioning)? {
+                guard !isTornDown else { return nil }
                 recordNoteHeroDiagnostic("dismiss interaction available=\(interactive != nil)")
                 return interactive
             }
@@ -1076,21 +1253,45 @@ private final class NoteHeroHost<Content: View>: UIViewController {
     let hosting: UIHostingController<Content>
     private let darkStatusBar: Bool
 
-    init(rootView: Content, darkStatusBar: Bool = false) {
+    init(rootView: Content, darkStatusBar: Bool = false, userInterfaceStyleOverride: UIUserInterfaceStyle = .unspecified) {
         hosting = UIHostingController(rootView: rootView)
         self.darkStatusBar = darkStatusBar
         super.init(nibName: nil, bundle: nil)
         if darkStatusBar {
             modalPresentationCapturesStatusBarAppearance = true
             overrideUserInterfaceStyle = .dark
+            hosting.overrideUserInterfaceStyle = .dark
+        } else {
+            applyUserInterfaceStyleOverride(userInterfaceStyleOverride)
         }
     }
     required init?(coder: NSCoder) { nil }
+
+    func applyUserInterfaceStyleOverride(_ style: UIUserInterfaceStyle) {
+        guard !darkStatusBar else { return }
+        if overrideUserInterfaceStyle != style {
+            overrideUserInterfaceStyle = style
+        }
+        if hosting.overrideUserInterfaceStyle != style {
+            hosting.overrideUserInterfaceStyle = style
+        }
+        let capturesStatusBar = style != .unspecified
+        if modalPresentationCapturesStatusBarAppearance != capturesStatusBar {
+            modalPresentationCapturesStatusBarAppearance = capturesStatusBar
+        }
+        setNeedsStatusBarAppearanceUpdate()
+    }
+
     override var preferredStatusBarStyle: UIStatusBarStyle {
-        darkStatusBar ? .lightContent : super.preferredStatusBarStyle
+        if darkStatusBar { return .lightContent }
+        switch overrideUserInterfaceStyle {
+        case .dark: return .lightContent
+        case .light: return .darkContent
+        default: return super.preferredStatusBarStyle
+        }
     }
     override var childForStatusBarStyle: UIViewController? {
-        darkStatusBar ? nil : hosting
+        (darkStatusBar || overrideUserInterfaceStyle != .unspecified) ? nil : hosting
     }
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -1152,7 +1353,8 @@ final class NoteHeroScene {
     private let transfersImage: Bool
     private let hasSourceCard: Bool
     private let coverScrolledOffscreen: Bool
-    private var shouldConcealSourceCard: Bool { hasSourceCard && !coverScrolledOffscreen }
+    private let reduceMotion: Bool
+    private var shouldConcealSourceCard: Bool { hasSourceCard && !coverScrolledOffscreen && !reduceMotion }
     private let feedForeground: NoteHeroFeedForeground?
     let headerController: UIHostingController<AnyView>?
     let footerController: UIHostingController<AnyView>?
@@ -1163,13 +1365,36 @@ final class NoteHeroScene {
     init?(context: any UIViewControllerContextTransitioning, opening: Bool, card: Bool,
           source: NoteHeroGeometry, destination: NoteHeroGeometry,
           foregroundHeader: (() -> AnyView)? = nil,
-          cardFooter: (() -> AnyView)? = nil) {
+          cardFooter: (() -> AnyView)? = nil,
+          reduceMotion: Bool? = nil) {
         self.context = context; self.opening = opening; self.card = card
         self.source = source; self.destination = destination
+        let reduceMotion = reduceMotion ?? UIAccessibility.isReduceMotionEnabled
+        self.reduceMotion = reduceMotion
         container = context.containerView
+        let key: UITransitionContextViewControllerKey = opening ? .to : .from
+        guard let controller = context.viewController(forKey: key),
+              let page = context.view(forKey: opening ? .to : .from) else { return nil }
+        self.page = page
+        let presentingController = context.viewController(forKey: opening ? .from : .to)
+        let styleOverride: UIUserInterfaceStyle
+        if !card {
+            styleOverride = .dark
+        } else if controller.overrideUserInterfaceStyle != .unspecified {
+            styleOverride = controller.overrideUserInterfaceStyle
+        } else if let presentingStyle = presentingController?.overrideUserInterfaceStyle,
+                  presentingStyle != .unspecified {
+            styleOverride = presentingStyle
+        } else if controller.traitCollection.userInterfaceStyle != .unspecified,
+                  controller.traitCollection.userInterfaceStyle != container.traitCollection.userInterfaceStyle {
+            styleOverride = controller.traitCollection.userInterfaceStyle
+        } else {
+            styleOverride = .unspecified
+        }
         transitionRoot = UIView(frame: container.bounds)
         transitionRoot.backgroundColor = .clear
         transitionRoot.clipsToBounds = false
+        transitionRoot.overrideUserInterfaceStyle = styleOverride
         dimmingView = UIView(frame: container.bounds)
         dimmingView.backgroundColor = .black
         dimmingView.isUserInteractionEnabled = false
@@ -1181,7 +1406,12 @@ final class NoteHeroScene {
         cardShadowView.layer.shadowColor = UIColor.black.cgColor
         cardShadowView.isUserInteractionEnabled = false
         cardShadowView.isHidden = !card
-        let isDark = container.traitCollection.userInterfaceStyle == .dark
+        let effectiveStyle: UIUserInterfaceStyle = styleOverride != .unspecified
+            ? styleOverride
+            : (controller.traitCollection.userInterfaceStyle != .unspecified
+                ? controller.traitCollection.userInterfaceStyle
+                : container.traitCollection.userInterfaceStyle)
+        let isDark = effectiveStyle == .dark
         dragShadowOpacity = isDark ? 0.45 : 0.22
         restingShadowOpacity = isDark ? 0.16 : 0.06
         maxDimAlpha = isDark ? 0.24 : 0.12
@@ -1190,10 +1420,6 @@ final class NoteHeroScene {
             : UIColor.label.withAlphaComponent(0.06).cgColor
         cardShadowView.layer.borderColor = cardBorderColor
         stage = UIView(frame: container.bounds)
-        let key: UITransitionContextViewControllerKey = opening ? .to : .from
-        guard let controller = context.viewController(forKey: key),
-              let page = context.view(forKey: opening ? .to : .from) else { return nil }
-        self.page = page
         if opening {
             page.frame = context.finalFrame(for: controller)
             container.addSubview(page)
@@ -1213,17 +1439,19 @@ final class NoteHeroScene {
                 measuredHeaderMinY: source.frame("header", "feed", in: container)?.minY,
                 safeAreaTop: windowInsets.top
             )
-            headerController = NoteHeroFeedForeground.makeHeaderOverlay(
+            let overlay = NoteHeroFeedForeground.makeHeaderOverlay(
                 topInset: topInset,
                 leadingInset: isRTL ? windowInsets.right : windowInsets.left,
                 trailingInset: isRTL ? windowInsets.left : windowInsets.right,
                 content: foregroundHeader
             )
+            overlay.overrideUserInterfaceStyle = styleOverride
+            headerController = overlay
         } else {
             headerController = nil
         }
         feedForeground = card ? NoteHeroFeedForeground(
-            presenting: context.viewController(forKey: opening ? .from : .to),
+            presenting: presentingController,
             in: container, header: headerController?.view, headerController: headerController) : nil
         id = card ? source.selectedID : destination.selectedID
         let image = destination.still(id) ?? source.still(id)
@@ -1239,37 +1467,6 @@ final class NoteHeroScene {
             fallback = CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
                               width: size.width, height: size.height)
         } else { fallback = bounds }
-        let measuredCardFrame = source.isCardPresent(id) ? source.frame("card", id, in: container) : nil
-        let measuredImageFrame = source.isCardPresent(id) ? source.frame("image", id, in: container) : nil
-        let rawDestinationViewport = destination.frame("viewport", id, in: container)
-        let rawDestinationImage = destination.frame("image", id, in: container)
-        from = card
-            ? NoteHeroFrameResolver.resolveSourceImageFrame(
-                measuredImage: measuredImageFrame,
-                cardFrame: measuredCardFrame,
-                coverRatio: source.coverRatio,
-                fallback: fallback
-            )
-            : (measuredImageFrame ?? fallback)
-        to = NoteHeroFrameResolver.resolveDestinationImageFrame(
-            measuredImage: rawDestinationImage,
-            viewport: rawDestinationViewport,
-            imageSize: image?.size,
-            fallback: fallback
-        )
-        cardFrame = measuredCardFrame ?? from
-        sourceFooter = card
-            ? NoteHeroFrameResolver.resolveSourceFooterFrame(
-                measuredFooter: source.isCardPresent(id) ? source.frame("footer", id, in: container) : nil,
-                cardFrame: cardFrame
-            )
-            : .zero
-        let resolvedVisibleCard = source.visibleCardFrame(id, in: container) ?? cardFrame.intersection(bounds)
-        visibleCardFrame = resolvedVisibleCard.isNull
-            ? CGRect(x: cardFrame.minX, y: min(max(cardFrame.minY, bounds.minY), bounds.maxY),
-                     width: cardFrame.width, height: 0)
-            : resolvedVisibleCard
-        hasSourceCard = !card || (measuredCardFrame != nil && !visibleCardFrame.isEmpty)
         func scrollBand(_ geometry: NoteHeroGeometry, id: String, in coordinateView: UIView) -> CGRect {
             var clip = (geometry.frame("scroll", id, in: coordinateView) ??
                 geometry.frame("scroll", "feed", in: coordinateView) ?? bounds).intersection(bounds)
@@ -1290,6 +1487,45 @@ final class NoteHeroScene {
             let visible = media.intersection(scroll).intersection(bounds)
             return visible.isNull ? CGRect(x: media.minX, y: scroll.minY, width: media.width, height: 0) : visible
         }
+        let measuredCardFrame = source.isCardPresent(id) ? source.frame("card", id, in: container) : nil
+        let measuredImageFrame = source.isCardPresent(id) ? source.frame("image", id, in: container) : nil
+        let rawSourceViewportRect = source.isCardPresent(id) ? source.frame("viewport", id, in: container) : nil
+        let sourceScrollBand = scrollBand(source, id: id, in: container)
+        let rawDestinationViewport = destination.frame("viewport", id, in: container)
+        let rawDestinationImage = destination.frame("image", id, in: container)
+        from = card
+            ? NoteHeroFrameResolver.resolveSourceImageFrame(
+                measuredImage: measuredImageFrame,
+                cardFrame: measuredCardFrame,
+                coverRatio: source.coverRatio,
+                fallback: fallback
+            )
+            : NoteHeroFrameResolver.resolveMediaSourceImageFrame(
+                measuredImage: measuredImageFrame,
+                viewport: rawSourceViewportRect,
+                scrollBounds: sourceScrollBand,
+                imageSize: image?.size,
+                fallback: fallback
+            )
+        to = NoteHeroFrameResolver.resolveDestinationImageFrame(
+            measuredImage: rawDestinationImage,
+            viewport: rawDestinationViewport,
+            imageSize: image?.size,
+            fallback: fallback
+        )
+        cardFrame = measuredCardFrame ?? from
+        sourceFooter = card
+            ? NoteHeroFrameResolver.resolveSourceFooterFrame(
+                measuredFooter: source.isCardPresent(id) ? source.frame("footer", id, in: container) : nil,
+                cardFrame: cardFrame
+            )
+            : .zero
+        let resolvedVisibleCard = source.visibleCardFrame(id, in: container) ?? cardFrame.intersection(bounds)
+        visibleCardFrame = resolvedVisibleCard.isNull
+            ? CGRect(x: cardFrame.minX, y: min(max(cardFrame.minY, bounds.minY), bounds.maxY),
+                     width: cardFrame.width, height: 0)
+            : resolvedVisibleCard
+        hasSourceCard = !card || (measuredCardFrame != nil && !visibleCardFrame.isEmpty)
         let rawSourceViewport = viewport(source, id: id, in: container, fallback: from)
         if card, !visibleCardFrame.isEmpty {
             let clipped = rawSourceViewport.intersection(visibleCardFrame)
@@ -1300,9 +1536,10 @@ final class NoteHeroScene {
         destinationViewport = viewport(destination, id: id, in: container, fallback: to)
         titleViewport = scrollBand(destination, id: id, in: container)
         coverScrolledOffscreen = card && !opening && transfersImage && destinationViewport.height <= 1
-        if card, hasSourceCard, !coverScrolledOffscreen, let cardFooter, !sourceFooter.isEmpty {
+        if card, hasSourceCard, !coverScrolledOffscreen, !reduceMotion, let cardFooter, !sourceFooter.isEmpty {
             let controller = UIHostingController(rootView: cardFooter())
             controller.safeAreaRegions = []
+            controller.overrideUserInterfaceStyle = styleOverride
             controller.view.backgroundColor = .clear
             controller.view.isUserInteractionEnabled = false
             controller.view.bounds = CGRect(origin: .zero, size: sourceFooter.size)
@@ -1333,13 +1570,15 @@ final class NoteHeroScene {
         background.clipsToBounds = true
         sourceTitle = hasSourceCard ? source.frame("title", id, in: container) : nil
         destinationTitle = destination.frame("title", id, in: container)
-        transfersTitle = card && hasSourceCard && !coverScrolledOffscreen && NoteHeroTitleVisibility.canTransfer(
+        transfersTitle = card && hasSourceCard && !coverScrolledOffscreen && !reduceMotion && NoteHeroTitleVisibility.canTransfer(
             source: sourceTitle, destination: destinationTitle, text: source.title, viewport: titleViewport)
         let sourceLabel = source.view("title", id) as? UILabel
         let destinationLabel = destination.view("title", id) as? UILabel
         titleScale = max(0.3, (sourceLabel?.font.pointSize ?? 15) / max(destinationLabel?.font.pointSize ?? 20, 1))
-        if transfersImage && !coverScrolledOffscreen {
-            source.conceal("image", id, true); destination.conceal("image", id, true)
+        let fadeOpenWithoutSourceCard = card && opening && !hasSourceCard
+        if transfersImage && !coverScrolledOffscreen && !reduceMotion && !fadeOpenWithoutSourceCard {
+            if hasSourceCard { source.conceal("image", id, true) }
+            destination.conceal("image", id, true)
         }
         page.backgroundColor = .clear
         transitionRoot.addSubview(dimmingView)
@@ -1353,7 +1592,7 @@ final class NoteHeroScene {
             // Only hide the real feed header when the foreground overlay is
             // actually mounted above stage; on iPad/non-tabbar hosts leave the
             // real header untouched so it never blinks out.
-            let concealCard = hasSourceCard && !coverScrolledOffscreen
+            let concealCard = hasSourceCard && !coverScrolledOffscreen && !reduceMotion
             source.setConcealed(
                 card: concealCard ? id : nil,
                 content: concealCard ? id : nil,
@@ -1371,7 +1610,7 @@ final class NoteHeroScene {
         mediaWindow.frame = bounds
         mediaMask.backgroundColor = .white
         mediaWindow.mask = mediaMask
-        mediaWindow.isHidden = !transfersImage || coverScrolledOffscreen
+        mediaWindow.isHidden = !transfersImage || coverScrolledOffscreen || reduceMotion || fadeOpenWithoutSourceCard
         stage.addSubview(mediaWindow)
         mediaWindow.addSubview(movingImage)
         if transfersTitle, let sourceTitle, let destinationTitle {
@@ -1416,7 +1655,21 @@ final class NoteHeroScene {
             container.addSubview(input)
             inputSurface = input
         }
-        setEndpoint(expanded: !opening)
+        if reduceMotion {
+            setEndpoint(expanded: true)
+            transitionRoot.alpha = opening ? 0 : 1
+            feedForeground?.alpha = opening ? 1 : 0
+        } else if fadeOpenWithoutSourceCard {
+            setEndpoint(expanded: true)
+            stage.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+            stage.alpha = 0
+            cardShadowView.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+            cardShadowView.alpha = 0
+            dimmingView.alpha = 0
+            feedForeground?.alpha = 1
+        } else {
+            setEndpoint(expanded: !opening)
+        }
     }
 
     private func collapsedPageTransform() -> CGAffineTransform {
@@ -1570,7 +1823,7 @@ final class NoteHeroScene {
             y: edge ? translation.y : NoteHeroDragGeometry.rubberBand(translation.y)
         )
         let progress = max(0, edge ? damped.x / max(bounds.width, 1) : damped.y / max(bounds.height, 1))
-        let scale = UIAccessibility.isReduceMotionEnabled ? 1 :
+        let scale = reduceMotion ? 1 :
             max(edge ? 0.78 : 0.52, 1 - progress * (edge ? 0.22 : 0.65))
         let tx = damped.x + (anchor.x - bounds.midX) * (1 - scale)
         let ty = damped.y + (anchor.y - bounds.midY) * (1 - scale)
@@ -1630,17 +1883,59 @@ final class NoteHeroScene {
     func settle(expanded: Bool, velocity: CGPoint = .zero, completion: @escaping () -> Void) {
         settlementID += 1
         let token = settlementID
+        if reduceMotion {
+            // Crossfade cleanly without snapshotting an uncommitted hierarchy
+            // or prematurely concealing the live source card.
+            let animator = UIViewPropertyAnimator(duration: 0.2, curve: .easeOut) {
+                if expanded {
+                    if !self.opening {
+                        self.setEndpoint(expanded: true)
+                    }
+                    self.transitionRoot.alpha = 1
+                    self.stage.alpha = 1
+                    self.feedForeground?.alpha = 0
+                } else {
+                    self.transitionRoot.alpha = 0
+                    self.stage.alpha = 0
+                    self.cardShadowView.alpha = 0
+                    self.dimmingView.alpha = 0
+                    self.feedForeground?.alpha = 1
+                }
+            }
+            animator.addCompletion { [weak self] _ in
+                guard let self, self.settlementID == token else { return }
+                self.settlement = nil
+                completion()
+            }
+            settlement = animator
+            animator.startAnimation()
+            return
+        }
+        if card, expanded, !hasSourceCard {
+            // Opening (or cancelling a dismiss) without a live source card:
+            // fade+scale cleanly at full screen rather than snapping a rounded
+            // box onto the center of the screen.
+            let animator = UIViewPropertyAnimator(duration: 0.28, dampingRatio: 0.9) {
+                self.setEndpoint(expanded: true)
+            }
+            animator.addCompletion { [weak self] _ in
+                guard let self, self.settlementID == token else { return }
+                self.settlement = nil
+                completion()
+            }
+            settlement = animator
+            animator.startAnimation()
+            return
+        }
         if card, !expanded, (!hasSourceCard || coverScrolledOffscreen) {
             // Card was removed from the feed (e.g. unliked in Bookmarks or
             // filtered via #topic) or its cover is scrolled completely offscreen
             // in the reader: dismiss with a crisp scale-fade instead of flying
             // to a neighbor slot or swooping in from y < 0.
             footerController?.view.alpha = 0
-            let animator = UIViewPropertyAnimator(duration: UIAccessibility.isReduceMotionEnabled ? 0.18 : 0.24, curve: .easeOut) {
-                if !UIAccessibility.isReduceMotionEnabled {
-                    self.stage.transform = self.stage.transform.scaledBy(x: 0.92, y: 0.92)
-                    self.cardShadowView.transform = self.cardShadowView.transform.scaledBy(x: 0.92, y: 0.92)
-                }
+            let animator = UIViewPropertyAnimator(duration: 0.24, curve: .easeOut) {
+                self.stage.transform = self.stage.transform.scaledBy(x: 0.92, y: 0.92)
+                self.cardShadowView.transform = self.cardShadowView.transform.scaledBy(x: 0.92, y: 0.92)
                 self.stage.alpha = 0
                 self.cardShadowView.alpha = 0
                 self.dimmingView.alpha = 0
@@ -1655,24 +1950,14 @@ final class NoteHeroScene {
             animator.startAnimation()
             return
         }
-        if UIAccessibility.isReduceMotionEnabled {
-            // Crossfade the settled geometry. Shortening a spatial spring still
-            // performs the motion the user asked to reduce.
-            let snapshot = transitionRoot.snapshotView(afterScreenUpdates: false)
-            if let snapshot {
-                snapshot.frame = transitionRoot.frame
-                transitionRoot.superview?.insertSubview(snapshot, aboveSubview: transitionRoot)
-            }
-            UIView.performWithoutAnimation {
-                self.setEndpoint(expanded: expanded)
-                self.transitionRoot.alpha = 0
-            }
-            let animator = UIViewPropertyAnimator(duration: 0.2, curve: .easeOut) {
-                self.transitionRoot.alpha = 1
-                snapshot?.alpha = 0
+        if !card, !expanded, sourceViewport.height <= 1 {
+            // MediaViewer source was scrolled completely off-screen: fade out
+            // cleanly instead of collapsing into a 0-height sliver.
+            let animator = UIViewPropertyAnimator(duration: 0.22, curve: .easeOut) {
+                self.stage.alpha = 0
+                self.background.alpha = 0
             }
             animator.addCompletion { [weak self] _ in
-                snapshot?.removeFromSuperview()
                 guard let self, self.settlementID == token else { return }
                 self.settlement = nil
                 completion()
@@ -1752,10 +2037,38 @@ final class NoteHeroScene {
 
     /// A returning image can be caught again before the spring has stopped.
     func interruptReturn(anchor: CGPoint, edge: Bool) -> CGPoint {
+        // Capture live presentation geometry BEFORE cancelling animations or
+        // stopping the property animator; otherwise presentation layers snap
+        // immediately to their full-screen endpoint.
+        let stageLayer = stage.layer.presentation() ?? stage.layer
+        let imageFrame = movingImage.layer.presentation()?.frame ?? movingImage.frame
+        let referenceLayer = stageLayer.superlayer ?? transitionRoot.layer.presentation() ?? transitionRoot.layer
+        let useStageFrame = movingImage.isHidden
+            || (card && (!transfersImage || coverScrolledOffscreen || mediaWindow.isHidden))
+        let frame: CGRect
+        let expandedRect: CGRect
+        if useStageFrame {
+            frame = stageLayer.convert(stageLayer.bounds, to: referenceLayer)
+            expandedRect = container.bounds
+        } else {
+            frame = stageLayer.convert(imageFrame, to: referenceLayer)
+            expandedRect = to
+        }
+        settlementID += 1
+        settlement?.stopAnimation(true)
+        settlement = nil
         transitionRoot.layer.removeAllAnimations()
         dimmingView.layer.removeAllAnimations()
         cardShadowView.layer.removeAllAnimations()
         stage.layer.removeAllAnimations()
+        mediaWindow.layer.removeAllAnimations()
+        mediaMask.layer.removeAllAnimations()
+        movingImage.layer.removeAllAnimations()
+        titleWindow.layer.removeAllAnimations()
+        titleMask.layer.removeAllAnimations()
+        movingTitle.layer.removeAllAnimations()
+        sourceTitleView.layer.removeAllAnimations()
+        cardMask.layer.removeAllAnimations()
         background.layer.removeAllAnimations()
         page.layer.removeAllAnimations()
         returningCover?.layer.removeAllAnimations()
@@ -1772,14 +2085,8 @@ final class NoteHeroScene {
         if card && shouldConcealSourceCard {
             source.setConcealed(card: id, content: id)
         }
-        let imageFrame = movingImage.layer.presentation()?.frame ?? movingImage.frame
-        let stageLayer = stage.layer.presentation() ?? stage.layer
-        let frame = stageLayer.convert(imageFrame, to: container.layer)
-        settlementID += 1
-        settlement?.stopAnimation(true)
-        settlement = nil
         let translation = NoteHeroDragGeometry.resumedTranslation(
-            frame: frame, expanded: to, bounds: container.bounds, anchor: anchor, horizontal: edge)
+            frame: frame, expanded: expandedRect, bounds: container.bounds, anchor: anchor, horizontal: edge)
         follow(translation: translation, anchor: anchor, edge: edge)
         return translation
     }
@@ -1839,6 +2146,7 @@ private final class NoteHeroInteraction: NSObject, UIViewControllerInteractiveTr
     private var feedback = NoteDismissalFeedback()
     var anchor = CGPoint.zero
     private(set) var isReturning = false
+    private var aborted = false
     var wantsInteractiveStart: Bool { true }
 
     init(card: Bool, source: NoteHeroGeometry, destination: NoteHeroGeometry,
@@ -1848,7 +2156,23 @@ private final class NoteHeroInteraction: NSObject, UIViewControllerInteractiveTr
         self.viewport = viewport; self.edge = edge
         self.foregroundHeader = foregroundHeader; self.cardFooter = cardFooter
     }
+    func abortForTeardown() {
+        aborted = true
+        onComplete = nil
+        isReturning = false
+        pendingRelease = nil
+        if let activeScene = scene {
+            scene = nil
+            activeScene.context.finishInteractiveTransition()
+            activeScene.complete(true)
+        }
+    }
     func startInteractiveTransition(_ transitionContext: any UIViewControllerContextTransitioning) {
+        if aborted {
+            transitionContext.finishInteractiveTransition()
+            transitionContext.completeTransition(true)
+            return
+        }
         recordNoteHeroDiagnostic("free drag start transition")
         guard let scene = NoteHeroScene(context: transitionContext, opening: false, card: card,
                                         source: source, destination: destination,

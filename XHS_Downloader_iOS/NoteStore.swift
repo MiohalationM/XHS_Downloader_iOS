@@ -298,14 +298,13 @@ enum NoteMediaReconciler {
                     ))
                 }
             }
-            var usedSlots = Set<Int>()
-            var newlyClaimed = Set<String>()
-            for candidate in remaining {
+            var candidateToSlots: [Int: [Int]] = [:]
+            var slotToCandidates: [Int: [Int]] = [:]
+            for (candidateIndex, candidate) in remaining.enumerated() {
                 guard let cNorm = normalizedFilename(candidate.originalFilename) else { continue }
                 let cLower = cNorm.lowercased()
                 let cStem = filenameStem(cNorm).lowercased()
-                let matchingIndices = slots.indices.filter { slotIndex in
-                    guard !usedSlots.contains(slotIndex) else { return false }
+                let matchingSlots = slots.indices.filter { slotIndex in
                     let slot = slots[slotIndex]
                     guard slot.isVideo == candidate.isVideo else { return false }
                     if let pw = slot.pixelWidth, let ph = slot.pixelHeight, pw > 0, ph > 0,
@@ -314,9 +313,18 @@ enum NoteMediaReconciler {
                     }
                     return slot.normalizedName == cLower || slot.stem == cStem
                 }
-                guard matchingIndices.count == 1, let slotIndex = matchingIndices.first else { continue }
+                guard !matchingSlots.isEmpty else { continue }
+                candidateToSlots[candidateIndex] = matchingSlots
+                for slotIndex in matchingSlots {
+                    slotToCandidates[slotIndex, default: []].append(candidateIndex)
+                }
+            }
+            var newlyClaimed = Set<String>()
+            for (candidateIndex, matchingSlots) in candidateToSlots {
+                guard matchingSlots.count == 1, let slotIndex = matchingSlots.first,
+                      slotToCandidates[slotIndex]?.count == 1 else { continue }
+                let candidate = remaining[candidateIndex]
                 let slot = slots[slotIndex]
-                usedSlots.insert(slotIndex)
                 applyRebind(candidate, to: &updated[slot.noteIndex].mediaAssets[slot.assetIndex])
                 updated[slot.noteIndex].updatedAt = Date()
                 healed.insert(updated[slot.noteIndex].id)
@@ -381,13 +389,12 @@ enum NoteMediaReconciler {
                     ))
                 }
             }
-            var usedSlots = Set<Int>()
-            var newlyClaimed = Set<String>()
-            for candidate in remaining {
+            var candidateToSlots: [Int: [Int]] = [:]
+            var slotToCandidates: [Int: [Int]] = [:]
+            for (candidateIndex, candidate) in remaining.enumerated() {
                 guard let cDate = candidate.creationDate,
                       candidate.pixelWidth > 0, candidate.pixelHeight > 0 else { continue }
-                let matchingIndices = slots.indices.filter { slotIndex in
-                    guard !usedSlots.contains(slotIndex) else { return false }
+                let matchingSlots = slots.indices.filter { slotIndex in
                     let slot = slots[slotIndex]
                     guard slot.isVideo == candidate.isVideo,
                           slot.pixelWidth == candidate.pixelWidth,
@@ -396,9 +403,18 @@ enum NoteMediaReconciler {
                     let matchesCreated = abs(cDate.timeIntervalSince(slot.recordCreatedAt)) <= 30
                     return matchesPublished || matchesCreated
                 }
-                guard matchingIndices.count == 1, let slotIndex = matchingIndices.first else { continue }
+                guard !matchingSlots.isEmpty else { continue }
+                candidateToSlots[candidateIndex] = matchingSlots
+                for slotIndex in matchingSlots {
+                    slotToCandidates[slotIndex, default: []].append(candidateIndex)
+                }
+            }
+            var newlyClaimed = Set<String>()
+            for (candidateIndex, matchingSlots) in candidateToSlots {
+                guard matchingSlots.count == 1, let slotIndex = matchingSlots.first,
+                      slotToCandidates[slotIndex]?.count == 1 else { continue }
+                let candidate = remaining[candidateIndex]
                 let slot = slots[slotIndex]
-                usedSlots.insert(slotIndex)
                 applyRebind(candidate, to: &updated[slot.noteIndex].mediaAssets[slot.assetIndex])
                 updated[slot.noteIndex].updatedAt = Date()
                 healed.insert(updated[slot.noteIndex].id)
@@ -448,7 +464,7 @@ enum NoteMediaReconciler {
                         if abs(cDate.timeIntervalSince(target.createdAt)) <= 180 { return true }
                         if let pub = target.publishedAt, abs(cDate.timeIntervalSince(pub)) <= 60 { return true }
                     }
-                    return prefixMatches.count == 1 && target.titleLength >= 8
+                    return false
                 }
                 guard corroborated.count == 1, let target = corroborated.first else { continue }
                 grouped[target.noteIndex, default: []].append(candidate)
@@ -601,10 +617,10 @@ enum NoteMediaReconciler {
 
     private static func applyRebind(_ candidate: OrphanPhotoCandidate, to record: inout MediaAssetRecord) {
         record.localIdentifier = candidate.localIdentifier
-        if record.pixelWidth == nil, candidate.pixelWidth > 0 { record.pixelWidth = candidate.pixelWidth }
-        if record.pixelHeight == nil, candidate.pixelHeight > 0 { record.pixelHeight = candidate.pixelHeight }
-        if record.isLive == nil, candidate.isLive { record.isLive = true }
-        if record.fileName.isEmpty, let norm = normalizedFilename(candidate.originalFilename) {
+        if candidate.pixelWidth > 0 { record.pixelWidth = candidate.pixelWidth }
+        if candidate.pixelHeight > 0 { record.pixelHeight = candidate.pixelHeight }
+        record.isLive = candidate.isLive ? true : nil
+        if let norm = normalizedFilename(candidate.originalFilename), !norm.isEmpty {
             record.fileName = norm
         }
     }
@@ -616,9 +632,25 @@ enum NoteMediaReconciler {
     ) {
         for candidate in candidates {
             guard !note.mediaAssets.contains(where: { $0.localIdentifier == candidate.localIdentifier }) else { continue }
-            if let unresolvedIndex = note.mediaAssets.firstIndex(where: { record in
+            let candidateNorm = normalizedFilename(candidate.originalFilename)
+            let candidateStem = candidateNorm.map { filenameStem($0).lowercased() }
+            let candidateSeq = sequenceIndex(from: candidate.originalFilename)
+            let preferredIndex = note.mediaAssets.firstIndex(where: { record in
+                guard isUnresolvedPhotoRecord(record, presentPhotoIDs: presentPhotoIDs),
+                      record.isVideo == candidate.isVideo else { return false }
+                if let candidateStem, let recNorm = normalizedFilename(record.fileName),
+                   filenameStem(recNorm).lowercased() == candidateStem {
+                    return true
+                }
+                if let candidateSeq, sequenceIndex(from: record.fileName) == candidateSeq {
+                    return true
+                }
+                return false
+            })
+            let unresolvedIndex = preferredIndex ?? note.mediaAssets.firstIndex(where: { record in
                 isUnresolvedPhotoRecord(record, presentPhotoIDs: presentPhotoIDs) && record.isVideo == candidate.isVideo
-            }) {
+            })
+            if let unresolvedIndex {
                 applyRebind(candidate, to: &note.mediaAssets[unresolvedIndex])
             } else {
                 var record = MediaAssetRecord(

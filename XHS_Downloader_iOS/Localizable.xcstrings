@@ -139,6 +139,52 @@
         }
       }
     },
+    "action.pause": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫停"
+          }
+        }
+      }
+    },
+    "action.resume": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "繼續"
+          }
+        }
+      }
+    },
     "action.retry": {
       "extractionState": "stale",
       "localizations": {
@@ -522,6 +568,29 @@
         }
       }
     },
+    "backup.import.summary_split": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notes +%lld / merged %lld · History +%lld / merged %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "笔记新增 %lld / 合并 %lld · 历史新增 %lld / 合并 %lld"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "筆記新增 %lld / 合併 %lld · 歷史新增 %lld / 合併 %lld"
+          }
+        }
+      }
+    },
     "browser.back": {
       "localizations": {
         "en": {
@@ -540,6 +609,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "後退"
+          }
+        }
+      }
+    },
+    "browser.batch_download": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download selected (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "批量下载 (%lld)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "批次下載 (%lld)"
           }
         }
       }
@@ -588,6 +680,29 @@
         }
       }
     },
+    "browser.clear_address": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear address"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除地址"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除網址"
+          }
+        }
+      }
+    },
     "browser.download_this": {
       "localizations": {
         "en": {
@@ -628,6 +743,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "前進"
+          }
+        }
+      }
+    },
+    "browser.keep_open_queued": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Added to download queue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加入下载队列"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加入下載佇列"
           }
         }
       }
@@ -1097,6 +1235,29 @@
         }
       }
     },
+    "common.clear": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        }
+      }
+    },
     "common.close": {
       "localizations": {
         "en": {
@@ -1501,6 +1662,29 @@
         }
       }
     },
+    "detail.choose_later": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Later"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍后选择"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍後選擇"
+          }
+        }
+      }
+    },
     "detail.copy_link": {
       "localizations": {
         "en": {
@@ -1706,6 +1890,29 @@
         }
       }
     },
+    "detail.open_browser_capture": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open in built-in browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在内置浏览器中打开抓取"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在內建瀏覽器中開啟抓取"
+          }
+        }
+      }
+    },
     "detail.open_in_library": {
       "localizations": {
         "en": {
@@ -1794,28 +2001,6 @@
         }
       }
     },
-    "detail.reveal_in_library": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show in Notes"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在笔记页定位"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在筆記頁定位"
-          }
-        }
-      }
-    },
     "detail.resources": {
       "localizations": {
         "en": {
@@ -1856,6 +2041,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "只重試失敗項"
+          }
+        }
+      }
+    },
+    "detail.reveal_in_library": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show in Notes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在笔记页定位"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在筆記頁定位"
           }
         }
       }
@@ -2093,19 +2300,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Return here to queue or pick media automatically"
+            "value": "Tap Paste and download below (or enable automatic clipboard detection in Settings)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "回到本应用即可自动下载或选择媒体"
+            "value": "点击下方按钮从剪贴板开始下载（也可在设置中开启自动读取剪贴板）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "回到本應用即可自動下載或選擇媒體"
+            "value": "點擊下方按鈕從剪貼簿開始下載（也可在設定中開啟自動讀取剪貼簿）"
           }
         }
       }
@@ -3746,6 +3953,29 @@
         }
       }
     },
+    "library.author.view_notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View saved notes by author"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看该作者已存笔记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檢視該作者已存筆記"
+          }
+        }
+      }
+    },
     "library.authors": {
       "extractionState": "manual",
       "localizations": {
@@ -3770,6 +4000,29 @@
       }
     },
     "library.collection.add": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add to collection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入合集"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入合集"
+          }
+        }
+      }
+    },
+    "library.collection.batch_add": {
       "extractionState": "manual",
       "localizations": {
         "en": {
@@ -3861,6 +4114,29 @@
         }
       }
     },
+    "library.collection.manage": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage collections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理合集"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理合集"
+          }
+        }
+      }
+    },
     "library.collection.name": {
       "extractionState": "manual",
       "localizations": {
@@ -3903,6 +4179,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "新增合集"
+          }
+        }
+      }
+    },
+    "library.collection.remove_note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove from collection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移出合集"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移出合集"
           }
         }
       }
@@ -4104,6 +4403,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "全部"
+          }
+        }
+      }
+    },
+    "library.filter.empty": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching notes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该筛选下还没有笔记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "該篩選下還沒有筆記"
           }
         }
       }
@@ -4491,19 +4813,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Deleting notes removes their text, likes, bookmarks and task history. You can keep the original media or delete it from Photos and Files as well."
+            "value": "Deleting notes removes their text, favorites, collection links, and task history. You can keep the original media or delete it from Photos and Files as well."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "删除笔记会移除正文、喜欢、收藏和相关任务历史。可保留原始媒体，或同时从照片与文件中删除。"
+            "value": "删除笔记会移除正文、收藏、合集关联和相关任务历史。可保留原始媒体，或同时从照片与文件中删除。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "刪除筆記會移除正文、喜歡、收藏和相關任務歷史。可保留原始媒體，或同時從照片與檔案中刪除。"
+            "value": "刪除筆記會移除正文、收藏、合集關聯和相關任務歷史。可保留原始媒體，或同時從照片與檔案中刪除。"
           }
         }
       }
@@ -4794,6 +5116,29 @@
         }
       }
     },
+    "library.share_current": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share current media"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分享当前媒体"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分享目前媒體"
+          }
+        }
+      }
+    },
     "library.sort": {
       "extractionState": "manual",
       "localizations": {
@@ -5041,6 +5386,29 @@
         }
       }
     },
+    "manual.input.placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paste Xiaohongshu links or share text here"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在此粘贴小红书链接或分享文本"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在此貼上小紅書連結或分享文字"
+          }
+        }
+      }
+    },
     "manual.link_detected": {
       "extractionState": "manual",
       "localizations": {
@@ -5083,6 +5451,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待輸入連結"
+          }
+        }
+      }
+    },
+    "manual.links_detected_count": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld links detected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已识别 %lld 条链接"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已識別 %lld 條連結"
           }
         }
       }
@@ -5925,6 +6316,52 @@
         }
       }
     },
+    "settings.account.browser_cleared": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browser cookies cleared"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置浏览器 Cookie 已清除"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "內建瀏覽器 Cookie 已清除"
+          }
+        }
+      }
+    },
+    "settings.account.clear_browser": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear browser cookies"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除内置浏览器 Cookie"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除內建瀏覽器 Cookie"
+          }
+        }
+      }
+    },
     "settings.account.hint": {
       "localizations": {
         "en": {
@@ -6372,6 +6809,28 @@
         }
       }
     },
+    "settings.debug_notifications": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Silent status notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅已授权时发送通知"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅已授權時傳送通知"
+          }
+        }
+      }
+    },
     "settings.destination": {
       "localizations": {
         "en": {
@@ -6501,6 +6960,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "下載"
+          }
+        }
+      }
+    },
+    "settings.files_only_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applies when saving to Files."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在保存位置包含「文件」时生效。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅在儲存位置包含「檔案」時生效。"
           }
         }
       }
@@ -6844,19 +7326,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Create Live Photos when possible"
+            "value": "Live Photo mode"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "尽可能创建 Live Photo"
+            "value": "实况照片保存方式"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "盡可能建立 Live Photo"
+            "value": "原況照片儲存方式"
           }
         }
       }
@@ -6982,19 +7464,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Available: {username}, {userId}, {title}, {postId}, {publishTime}, {index}, {index_padded}, {downloadTimestamp}"
+            "value": "Available: {username}, {userId}, {redId}, {title}, {postId}, {publishTime}, {index}, {index_padded}, {downloadTimestamp}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可用占位符：{username}、{userId}、{title}、{postId}、{publishTime}、{index}、{index_padded}、{downloadTimestamp}"
+            "value": "可用占位符：{username}、{userId}、{redId}、{title}、{postId}、{publishTime}、{index}、{index_padded}、{downloadTimestamp}"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "可用預留位置：{username}、{userId}、{title}、{postId}、{publishTime}、{index}、{index_padded}、{downloadTimestamp}"
+            "value": "可用預留位置：{username}、{userId}、{redId}、{title}、{postId}、{publishTime}、{index}、{index_padded}、{downloadTimestamp}"
           }
         }
       }
@@ -7004,19 +7486,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Author, title, index"
+            "value": "Author, title, publish date"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "作者、标题、序号"
+            "value": "作者、标题、发布时间"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "作者、標題、序號"
+            "value": "作者、標題、發佈時間"
           }
         }
       }
@@ -7221,28 +7703,6 @@
         }
       }
     },
-    "settings.debug_notifications": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Diagnostic notifications"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "诊断通知"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "診斷通知"
-          }
-        }
-      }
-    },
     "settings.notifications": {
       "extractionState": "stale",
       "localizations": {
@@ -7262,6 +7722,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "完成通知"
+          }
+        }
+      }
+    },
+    "settings.notifications.hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Completion notifications ask for system permission. Silent notifications only deliver if permission was already granted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成通知会请求系统通知权限；仅已授权时发送通知不会弹出系统授权请求。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成通知會請求系統通知權限；僅已授權時傳送通知不會彈出系統授權請求。"
           }
         }
       }
@@ -7555,6 +8038,29 @@
         }
       }
     },
+    "settings.storage.clear_pending": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear pending transfers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理残留传输缓存"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理殘留傳輸快取"
+          }
+        }
+      }
+    },
     "settings.storage.clear_previews": {
       "localizations": {
         "en": {
@@ -7775,6 +8281,29 @@
         }
       }
     },
+    "settings.storage.pending_cleared": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending transfer caches cleared"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "残留传输缓存已清理"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "殘留傳輸快取已清理"
+          }
+        }
+      }
+    },
     "settings.storage.previews": {
       "localizations": {
         "en": {
@@ -7932,6 +8461,29 @@
         }
       }
     },
+    "settings.update.open_release": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View release"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往下载"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往下載"
+          }
+        }
+      }
+    },
     "settings.use_web_session": {
       "localizations": {
         "en": {
@@ -8026,19 +8578,42 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Write publish time"
+            "value": "Use publish date as saved date"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "写入发布时间"
+            "value": "按笔记发布时间写入日期"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "寫入發佈時間"
+            "value": "按筆記發佈時間寫入日期"
+          }
+        }
+      }
+    },
+    "settings.write_publish_time.hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sets the saved photo and file creation date to the note's publish time."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将保存的照片和文件创建时间设为笔记发布时间（照片与文件均生效）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將儲存的照片與檔案建立時間設為筆記發佈時間（照片與檔案均生效）。"
           }
         }
       }

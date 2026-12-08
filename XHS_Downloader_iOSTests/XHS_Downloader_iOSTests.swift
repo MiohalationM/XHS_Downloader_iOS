@@ -66,7 +66,7 @@ struct XHS_Downloader_iOSTests {
             downloadEpochSeconds: 123,
             preferences: preferences
         )
-        #expect(name == "A_B_post-1_02_02")
+        #expect(name == "A_B_post-1_02")
     }
 
     @Test func interruptedTasksBecomeResumablePauses() async throws {

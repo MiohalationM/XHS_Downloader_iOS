@@ -8,7 +8,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-iOS%2017.0%2B-FF2442?style=flat-square&logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 [![Swift](https://img.shields.io/badge/Swift-SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white)](https://swift.org/)
-[![Version](https://img.shields.io/badge/Version-1.1-0A84FF?style=flat-square)](https://github.com/MiohalationM/XHS_Downloader_iOS/releases)
+[![Version](https://img.shields.io/badge/Version-1.2-0A84FF?style=flat-square)](https://github.com/MiohalationM/XHS_Downloader_iOS/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
 [功能特性](#-功能特性) · [页面截图](#-页面截图) · [安装与使用](#-安装与使用) · [源码构建](#-源码构建) · [上游致谢与协议](#-上游致谢与开源协议)
