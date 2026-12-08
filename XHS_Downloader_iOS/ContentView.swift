@@ -1332,149 +1332,165 @@ private struct TaskDetailView: View {
     var body: some View {
         Group {
             if let task {
-                ScrollView {
-                    VStack(spacing: 16) {
-                        errorRecoveryBanner(task)
-                        saveSummary(task)
-                        GlassSegmentedScope(items: [
-                            GlassChipItem(value: 0, title: L10n.text("detail.files")),
-                            GlassChipItem(value: 1, title: L10n.text("detail.caption")),
-                            GlassChipItem(value: 2, title: L10n.text("detail.resources"))
-                        ], selection: $section)
-                        .frame(maxWidth: .infinity)
-                        .accessibilityElement(children: .contain)
-
-                        Group {
-                            switch section {
-                            case 0: mediaSection(task)
-                            case 1: captionSection(task)
-                            default: resourcesSection(task)
-                            }
-                        }
-                        .animation(XHSDesign.animation(reduceMotion, XHSDesign.snappy), value: section)
-                    }
-                    .padding()
-                }
-                .overlay {
-                    GeometryReader { proxy in
-                        Color.clear
-                            .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "scroll", id: "feed"))
-                            .padding(.top, proxy.safeAreaInsets.top)
-                            .padding(.bottom, proxy.safeAreaInsets.bottom)
-                    }
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                }
-                .task(id: task.mediaAssets.map(\.localIdentifier)) {
-                    await loadMissingAssetDimensions(for: task.mediaAssets)
-                    await verifyFallbackPhotoIDs(for: task.mediaAssets)
-                    syncDetailHeroPresence(for: task)
-                }
-                .onChange(of: section) { _, _ in
-                    syncDetailHeroPresence(for: task)
-                }
-                .onChange(of: ReaderRefreshKey(
-                    libraryRevision: coordinator.libraryRevision,
-                    assetsRevision: mediaLibrary.revision
-                )) { _, _ in
-                    guard readerPresentation.selection != nil else { return }
-                    Task { await refreshOpenedReaderNote(for: task) }
-                }
-                .background { GlassBackdrop(color: .coral, intensity: 0.7) }
-                .selectionFeedback(section)
-                .navigationTitle(task.title.isEmpty ? L10n.text("detail.title") : task.title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    if canOpenNoteReader(for: task) {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            detailReadButton(for: task)
-                        }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        detailToolbarMenu(for: task)
-                    }
-                }
-                .sheet(isPresented: $showsShare) {
-                    ActivityView(items: shareItems(task))
-                }
-                .sheet(isPresented: $showsBrowserCapture) {
-                    BrowserView(
-                        settings: coordinator.settings,
-                        initialURL: browserCaptureURL(for: task),
-                        onImport: { _, _ in },
-                        onCaptureMetadata: { payload in
-                            coordinator.retryTaskWithBrowserPayload(payload, taskID: task.id)
-                        }
-                    )
-                }
-                .fullScreenCover(item: $presentation.selection) { selection in
-                    MediaViewer(identifiers: selection.identifiers, initialIdentifier: selection.id,
-                                initialImage: selection.image, transition: previewTransition,
-                                onSelect: { id in lastInteractedMediaID = id })
-                        .presentationBackground(.black)
-                }
-                .background {
-                    readerHeroBackground(for: task)
-                }
-                .confirmationDialog(
-                    L10n.text("library.notes.delete"),
-                    isPresented: $confirmsReaderNoteDeletion,
-                    titleVisibility: .visible
-                ) {
-                    Button(L10n.text("library.notes.delete_keep_media"), role: .destructive) {
-                        Task { await deleteCurrentNoteOrTask(task, deleteMedia: false) }
-                    }
-                    Button(L10n.text("library.notes.delete_with_media"), role: .destructive) {
-                        Task { await deleteCurrentNoteOrTask(task, deleteMedia: true) }
-                    }
-                    Button(L10n.text("common.cancel"), role: .cancel) {}
-                } message: {
-                    Text(L10n.text("library.notes.delete_message"))
-                }
-                .onChange(of: readerPresentation.errorMessage) { _, message in
-                    if let message {
-                        presentation.errorMessage = message
-                        readerPresentation.errorMessage = nil
-                    }
-                }
-                .onDisappear {
-                    openReaderTask?.cancel()
-                    openReaderTask = nil
-                    presentation.cancel()
-                    readerPresentation.cancel()
-                    copyResetTask?.cancel()
-                    copyResetTask = nil
-                    archiveShareTask?.cancel()
-                    archiveShareTask = nil
-                    if archiveShare == nil, let directory = archiveShareDirectory {
-                        try? FileManager.default.removeItem(at: directory)
-                        archiveShareDirectory = nil
-                    }
-                }
-                .sheet(item: $archiveShare, onDismiss: {
-                    if let directory = archiveShareDirectory { try? FileManager.default.removeItem(at: directory) }
-                    archiveShareDirectory = nil
-                }) { MediaShareSheet(urls: $0.urls) }
-                .alert(L10n.text("common.notice"), isPresented: Binding(
-                    get: { presentation.errorMessage != nil },
-                    set: { if !$0 { presentation.errorMessage = nil } }
-                )) {
-                    Button(L10n.text("common.ok"), role: .cancel) {}
-                } message: { Text(presentation.errorMessage ?? "") }
+                taskDetailContent(task)
             } else {
-                GlassEmptyState(
-                    title: L10n.text("error.task_missing"),
-                    systemImage: "doc.questionmark"
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background { GlassBackdrop(color: .coral, intensity: 0.7) }
-                .task {
-                    if coordinator.focusedTask?.id == taskID {
-                        coordinator.focusedTask = nil
-                    }
-                }
+                missingTaskView
             }
         }
+    }
+
+    private func taskDetailContent(_ task: DownloadTaskRecord) -> some View {
+        taskScrollContent(task)
+            .navigationTitle(task.title.isEmpty ? L10n.text("detail.title") : task.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if canOpenNoteReader(for: task) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        detailReadButton(for: task)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    detailToolbarMenu(for: task)
+                }
+            }
+            .sheet(isPresented: $showsShare) {
+                ActivityView(items: shareItems(task))
+            }
+            .sheet(isPresented: $showsBrowserCapture) {
+                BrowserView(
+                    settings: coordinator.settings,
+                    initialURL: browserCaptureURL(for: task),
+                    onImport: { _, _ in },
+                    onCaptureMetadata: { payload in
+                        coordinator.retryTaskWithBrowserPayload(payload, taskID: task.id)
+                    }
+                )
+            }
+            .fullScreenCover(item: $presentation.selection) { selection in
+                MediaViewer(identifiers: selection.identifiers, initialIdentifier: selection.id,
+                            initialImage: selection.image, transition: previewTransition,
+                            onSelect: { id in lastInteractedMediaID = id })
+                    .presentationBackground(.black)
+            }
+            .background {
+                readerHeroBackground(for: task)
+            }
+            .confirmationDialog(
+                L10n.text("library.notes.delete"),
+                isPresented: $confirmsReaderNoteDeletion,
+                titleVisibility: .visible
+            ) {
+                Button(L10n.text("library.notes.delete_keep_media"), role: .destructive) {
+                    Task { await deleteCurrentNoteOrTask(task, deleteMedia: false) }
+                }
+                Button(L10n.text("library.notes.delete_with_media"), role: .destructive) {
+                    Task { await deleteCurrentNoteOrTask(task, deleteMedia: true) }
+                }
+                Button(L10n.text("common.cancel"), role: .cancel) {}
+            } message: {
+                Text(L10n.text("library.notes.delete_message"))
+            }
+            .onChange(of: readerPresentation.errorMessage) { _, message in
+                if let message {
+                    presentation.errorMessage = message
+                    readerPresentation.errorMessage = nil
+                }
+            }
+            .onDisappear { handleDetailDisappear() }
+            .sheet(item: $archiveShare, onDismiss: cleanupArchiveShare) { MediaShareSheet(urls: $0.urls) }
+            .alert(L10n.text("common.notice"), isPresented: Binding(
+                get: { presentation.errorMessage != nil },
+                set: { if !$0 { presentation.errorMessage = nil } }
+            )) {
+                Button(L10n.text("common.ok"), role: .cancel) {}
+            } message: { Text(presentation.errorMessage ?? "") }
+    }
+
+    private func taskScrollContent(_ task: DownloadTaskRecord) -> some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                errorRecoveryBanner(task)
+                saveSummary(task)
+                GlassSegmentedScope(items: [
+                    GlassChipItem(value: 0, title: L10n.text("detail.files")),
+                    GlassChipItem(value: 1, title: L10n.text("detail.caption")),
+                    GlassChipItem(value: 2, title: L10n.text("detail.resources"))
+                ], selection: $section)
+                .frame(maxWidth: .infinity)
+                .accessibilityElement(children: .contain)
+
+                Group {
+                    switch section {
+                    case 0: mediaSection(task)
+                    case 1: captionSection(task)
+                    default: resourcesSection(task)
+                    }
+                }
+                .animation(XHSDesign.animation(reduceMotion, XHSDesign.snappy), value: section)
+            }
+            .padding()
+        }
+        .overlay {
+            GeometryReader { proxy in
+                Color.clear
+                    .modifier(NoteHeroFrame(geometry: detailHeroGeometry, role: "scroll", id: "feed"))
+                    .padding(.top, proxy.safeAreaInsets.top)
+                    .padding(.bottom, proxy.safeAreaInsets.bottom)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+        .task(id: task.mediaAssets.map(\.localIdentifier)) {
+            await loadMissingAssetDimensions(for: task.mediaAssets)
+            await verifyFallbackPhotoIDs(for: task.mediaAssets)
+            syncDetailHeroPresence(for: task)
+        }
+        .onChange(of: section) { _, _ in
+            syncDetailHeroPresence(for: task)
+        }
+        .onChange(of: ReaderRefreshKey(
+            libraryRevision: coordinator.libraryRevision,
+            assetsRevision: mediaLibrary.revision
+        )) { _, _ in
+            guard readerPresentation.selection != nil else { return }
+            Task { await refreshOpenedReaderNote(for: task) }
+        }
+        .background { GlassBackdrop(color: .coral, intensity: 0.7) }
+        .selectionFeedback(section)
+    }
+
+    private var missingTaskView: some View {
+        GlassEmptyState(
+            title: L10n.text("error.task_missing"),
+            systemImage: "doc.questionmark"
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { GlassBackdrop(color: .coral, intensity: 0.7) }
+        .task {
+            if coordinator.focusedTask?.id == taskID {
+                coordinator.focusedTask = nil
+            }
+        }
+    }
+
+    private func handleDetailDisappear() {
+        openReaderTask?.cancel()
+        openReaderTask = nil
+        presentation.cancel()
+        readerPresentation.cancel()
+        copyResetTask?.cancel()
+        copyResetTask = nil
+        archiveShareTask?.cancel()
+        archiveShareTask = nil
+        if archiveShare == nil, let directory = archiveShareDirectory {
+            try? FileManager.default.removeItem(at: directory)
+            archiveShareDirectory = nil
+        }
+    }
+
+    private func cleanupArchiveShare() {
+        if let directory = archiveShareDirectory { try? FileManager.default.removeItem(at: directory) }
+        archiveShareDirectory = nil
     }
 
     private func browserCaptureURL(for task: DownloadTaskRecord) -> URL? {
