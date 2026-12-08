@@ -9,7 +9,7 @@ import Combine
 /// never in preferences, and are cleared when the account is signed out.
 enum SessionVault {
     static let hosts = ["www.xiaohongshu.com", "www.rednote.com"]
-    private static let serviceName = (Bundle.main.bundleIdentifier ?? "com.neoruaa.xhsdn") + ".cookies"
+    private static let serviceName = (Bundle.main.bundleIdentifier ?? "io.github.miohalationm.xhsdownloader") + ".cookies"
     private static func query(_ host: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: serviceName,
          kSecAttrAccount as String: host]

@@ -95,7 +95,7 @@ struct ImportInbox {
             let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, !trimmed.hasPrefix("$(") { return trimmed }
         }
-        return "group.com.neoruaa.xhsdn"
+        return "group.io.github.miohalationm.xhsdownloader"
     }()
 
     /// Derives `group.<hostBundleID>` for personal-team sideloads where signing

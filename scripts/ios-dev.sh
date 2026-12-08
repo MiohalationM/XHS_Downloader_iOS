@@ -76,7 +76,7 @@ if [[ "$action" == run ]]; then
         tail -60 "$output/build.log"; exit 1;
     }
     xcrun simctl install "$device" "$output/DerivedData/Build/Products/Debug-iphonesimulator/小红书下载器.app"
-    xcrun simctl launch --terminate-running-process "$device" com.neoruaa.xhsdn
+    xcrun simctl launch --terminate-running-process "$device" io.github.miohalationm.xhsdownloader
     exit 0
 fi
 

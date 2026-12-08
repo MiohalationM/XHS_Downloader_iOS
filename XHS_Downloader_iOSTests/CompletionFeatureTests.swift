@@ -1533,10 +1533,10 @@ struct EngineCoreRegressionTests {
         #expect(ImportRequest.directImport(from: URL(string: "xhsdn://import?text=%20%20")!) == nil)
 
         // Personal-team sideload App Group derivation
-        #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: "com.neoruaa.xhsdn.ABC123.ShareExtension")
-                == "group.com.neoruaa.xhsdn.ABC123")
-        #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: "com.neoruaa.xhsdn.ABC123")
-                == "group.com.neoruaa.xhsdn.ABC123")
+        #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: "io.github.miohalationm.xhsdownloader.ABC123.ShareExtension")
+                == "group.io.github.miohalationm.xhsdownloader.ABC123")
+        #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: "io.github.miohalationm.xhsdownloader.ABC123")
+                == "group.io.github.miohalationm.xhsdownloader.ABC123")
         #expect(ImportInbox.derivedGroupIdentifier(forBundleIdentifier: nil) == nil)
     }
 }

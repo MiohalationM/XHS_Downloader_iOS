@@ -5,7 +5,7 @@ import UIKit
 /// Delegate state is confined to `events`, including cancellation and reconnect.
 final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     static let shared = BackgroundTransfers()
-    static let sessionIdentifier = (Bundle.main.bundleIdentifier ?? "com.neoruaa.xhsdn") + ".media-transfers"
+    static let sessionIdentifier = (Bundle.main.bundleIdentifier ?? "io.github.miohalationm.xhsdownloader") + ".media-transfers"
     struct Progress: Sendable { let received: Int64; let expected: Int64; let bytesPerSecond: Double }
     private struct Response: Codable {
         let url: URL

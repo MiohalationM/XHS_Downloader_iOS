@@ -21,7 +21,7 @@
     <key>CFBundleDisplayName</key>
     <string>$(PRODUCT_NAME)</string>
     <key>XHSAppGroupIdentifier</key>
-    <string>group.com.neoruaa.xhsdn</string>
+    <string>group.io.github.miohalationm.xhsdownloader</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionAttributes</key>

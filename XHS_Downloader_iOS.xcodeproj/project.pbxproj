@@ -512,7 +512,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = com.neoruaa.xhsdn;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader;
 				PRODUCT_MODULE_NAME = XHS_Downloader_iOS;
 				PRODUCT_NAME = "小红书下载器";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -549,7 +549,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = com.neoruaa.xhsdn;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader;
 				PRODUCT_MODULE_NAME = XHS_Downloader_iOS;
 				PRODUCT_NAME = "小红书下载器";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -571,7 +571,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = "neoruaa.XHS-Downloader-iOSTests";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader.Tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -593,7 +593,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = "neoruaa.XHS-Downloader-iOSTests";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader.Tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -613,7 +613,7 @@
 				DEVELOPMENT_TEAM = TCKG4XJ3G2;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = "neoruaa.XHS-Downloader-iOSUITests";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader.UITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -633,7 +633,7 @@
 				DEVELOPMENT_TEAM = TCKG4XJ3G2;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = "neoruaa.XHS-Downloader-iOSUITests";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader.UITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -662,7 +662,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = com.neoruaa.xhsdn.ShareExtension;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader.ShareExtension;
 				PRODUCT_MODULE_NAME = XHSShareExtension;
 				PRODUCT_NAME = XHSShareExtension;
 				SKIP_INSTALL = YES;
@@ -692,7 +692,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = 1.2;
-				PRODUCT_BUNDLE_IDENTIFIER = com.neoruaa.xhsdn.ShareExtension;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.xhsdownloader.ShareExtension;
 				PRODUCT_MODULE_NAME = XHSShareExtension;
 				PRODUCT_NAME = XHSShareExtension;
 				SKIP_INSTALL = YES;
