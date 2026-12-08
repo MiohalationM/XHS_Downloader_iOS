@@ -89,6 +89,11 @@ final class ArchiveAccess: @unchecked Sendable {
                     }
                 }
                 if matching.isEmpty {
+                    // Restored ZIP archive files live under Application Support/XHSDownloader/RestoredArchives
+                    // and rebase automatically if iOS rotates the app container UUID across updates.
+                    if let rebased = BackupService.rebasedRestoredArchiveURL(for: path) {
+                        return rebased
+                    }
                     // Older sandbox-local archives need no external grant.
                     let normalized = ArchiveGrant.normalizedPath(path)
                     guard normalized.hasPrefix(homePrefix) || normalized.hasPrefix(tempPrefix) else {

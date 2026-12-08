@@ -46,10 +46,12 @@ protocol PhotoLibraryServing: Sendable {
     func saveLivePhoto(photoURL: URL, pairedVideoURL: URL, originalFilename: String?, creationDate: Date?) async throws -> String
     func deleteAssets(localIdentifiers: [String]) async throws
     func removeAssetsFromAppAlbum(localIdentifiers: [String]) async
+    func assetExistsLocally(_ localIdentifier: String) async -> Bool
 }
 
 extension PhotoLibraryServing {
     func removeAssetsFromAppAlbum(localIdentifiers: [String]) async {}
+    func assetExistsLocally(_ localIdentifier: String) async -> Bool { true }
 }
 
 actor PhotoLibraryService: PhotoLibraryServing {
@@ -160,6 +162,13 @@ actor PhotoLibraryService: PhotoLibraryServing {
         }
         guard assets.count > 0 else { return }
         try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(assets) }
+    }
+
+    func assetExistsLocally(_ localIdentifier: String) async -> Bool {
+        guard !localIdentifier.isEmpty, !localIdentifier.hasPrefix("file:") else { return false }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return false }
+        return PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject != nil
     }
 
     func removeAssetsFromAppAlbum(localIdentifiers: [String]) async {
@@ -803,18 +812,82 @@ final class DownloadCoordinator: ObservableObject {
         persistLibraryPreferences()
     }
 
-    /// Merges by identifier but refreshes the fields a later pass can fill in:
-    /// keeping the old record verbatim lost newly attached archive paths.
+    /// Merges by identifier (1-to-1 claiming initial slots, falling back to
+    /// sourceMediaID or normalized filename when attaching restored ZIP files),
+    /// deduplicating archive paths in original order (preserving Live Photo
+    /// still-then-motion order) and collapsing rotated container paths.
     private static func mergeAssets(_ lhs: [MediaAssetRecord], _ rhs: [MediaAssetRecord]) -> [MediaAssetRecord] {
         var result = lhs
+        let initialCount = result.count
+        var claimed = Set<Int>()
+
+        func deduplicatedPathsInOrder(_ paths: [String]) -> [String] {
+            var seen = Set<String>()
+            var ordered: [String] = []
+            for raw in paths {
+                let canonical = BackupService.canonicalArchivePath(raw)
+                if seen.insert(canonical).inserted {
+                    ordered.append(canonical)
+                }
+            }
+            return ordered
+        }
+
+        func pathsAreAccessible(_ paths: [String]) -> Bool {
+            guard !paths.isEmpty else { return false }
+            guard let lease = try? ArchiveAccess.shared.lease(paths: paths) else { return false }
+            defer { withExtendedLifetime(lease) {} }
+            return lease.urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
+        }
+
         for asset in rhs {
-            if let index = result.firstIndex(where: { $0.localIdentifier == asset.localIdentifier }) {
+            var matchedIndex: Int?
+            if !asset.localIdentifier.isEmpty && asset.localIdentifier != "file:" {
+                matchedIndex = (0..<initialCount).first(where: {
+                    !claimed.contains($0) && result[$0].localIdentifier == asset.localIdentifier
+                })
+            }
+            if matchedIndex == nil, let sourceID = asset.sourceMediaID, !sourceID.isEmpty {
+                matchedIndex = (0..<initialCount).first(where: {
+                    !claimed.contains($0) && result[$0].sourceMediaID == sourceID && result[$0].isVideo == asset.isVideo
+                })
+            }
+            if matchedIndex == nil, asset.localIdentifier.hasPrefix("file:"), !asset.fileName.isEmpty {
+                matchedIndex = (0..<initialCount).first(where: {
+                    !claimed.contains($0)
+                        && result[$0].isVideo == asset.isVideo
+                        && result[$0].fileName.caseInsensitiveCompare(asset.fileName) == .orderedSame
+                        && (asset.sourceMediaID == nil || result[$0].sourceMediaID == nil || result[$0].sourceMediaID == asset.sourceMediaID)
+                })
+            }
+            if let index = matchedIndex {
+                claimed.insert(index)
                 var merged = result[index]
-                if let paths = asset.filesPaths, !paths.isEmpty {
-                    merged.filesPaths = Array(Set((merged.filesPaths ?? []) + paths)).sorted()
+                let incomingPaths = asset.filesPaths.map(deduplicatedPathsInOrder) ?? []
+                if !incomingPaths.isEmpty {
+                    let existingPaths = merged.filesPaths.map(deduplicatedPathsInOrder) ?? []
+                    if !existingPaths.isEmpty && !pathsAreAccessible(existingPaths) && pathsAreAccessible(incomingPaths) {
+                        // Replace dead external paths with newly restored working files.
+                        merged.filesPaths = incomingPaths
+                        if merged.localIdentifier.hasPrefix("file:") || merged.localIdentifier.isEmpty {
+                            merged.localIdentifier = "file:" + incomingPaths.joined(separator: "\n")
+                        }
+                    } else {
+                        let combined = deduplicatedPathsInOrder(existingPaths + incomingPaths)
+                        merged.filesPaths = combined
+                        if merged.localIdentifier.isEmpty || merged.localIdentifier == "file:" {
+                            merged.localIdentifier = "file:" + combined.joined(separator: "\n")
+                        }
+                    }
+                } else if (merged.localIdentifier.isEmpty || merged.localIdentifier == "file:"),
+                          !asset.localIdentifier.isEmpty, asset.localIdentifier != "file:" {
+                    merged.localIdentifier = asset.localIdentifier
                 }
                 if let reused = asset.reusedFilesPaths, !reused.isEmpty {
-                    merged.reusedFilesPaths = Array(Set((merged.reusedFilesPaths ?? []) + reused)).sorted()
+                    merged.reusedFilesPaths = deduplicatedPathsInOrder((merged.reusedFilesPaths ?? []) + reused)
+                }
+                if let sourceMediaID = asset.sourceMediaID, merged.sourceMediaID == nil {
+                    merged.sourceMediaID = sourceMediaID
                 }
                 if let contentType = asset.contentType { merged.contentType = contentType }
                 if let isLive = asset.isLive { merged.isLive = isLive }
@@ -1058,20 +1131,20 @@ final class DownloadCoordinator: ObservableObject {
                         protectedPhotoIDs.insert(asset.localIdentifier)
                     }
                     for path in asset.archivePaths {
-                        protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                        protectedPaths.insert(BackupService.canonicalArchivePath(path))
                     }
                 }
                 for path in asset.reusedFilesPaths ?? [] {
-                    protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                    protectedPaths.insert(BackupService.canonicalArchivePath(path))
                 }
             }
             if !isExcluded {
                 for path in note.archiveTextPaths {
-                    protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                    protectedPaths.insert(BackupService.canonicalArchivePath(path))
                 }
             }
             for path in note.reusedArchiveTextPaths ?? [] {
-                protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                protectedPaths.insert(BackupService.canonicalArchivePath(path))
             }
         }
         for task in tasks {
@@ -1082,24 +1155,24 @@ final class DownloadCoordinator: ObservableObject {
                         protectedPhotoIDs.insert(asset.localIdentifier)
                     }
                     for path in asset.archivePaths {
-                        protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                        protectedPaths.insert(BackupService.canonicalArchivePath(path))
                     }
                 }
                 for path in asset.reusedFilesPaths ?? [] {
-                    protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                    protectedPaths.insert(BackupService.canonicalArchivePath(path))
                 }
             }
             if !isExcluded {
                 for path in task.archiveTextPaths ?? [] {
-                    protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                    protectedPaths.insert(BackupService.canonicalArchivePath(path))
                 }
             }
             for path in task.reusedArchiveTextPaths ?? [] {
-                protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+                protectedPaths.insert(BackupService.canonicalArchivePath(path))
             }
         }
         for path in additionalReusedPaths {
-            protectedPaths.insert(ArchiveGrant.normalizedPath(path))
+            protectedPaths.insert(BackupService.canonicalArchivePath(path))
         }
         return (protectedPhotoIDs, protectedPaths)
     }
@@ -1123,14 +1196,14 @@ final class DownloadCoordinator: ObservableObject {
             identifiers
                 .filter { $0.hasPrefix("file:") }
                 .flatMap { ArchiveAccess.paths(in: $0) }
-                .map(ArchiveGrant.normalizedPath)
+                .map(BackupService.canonicalArchivePath)
         )
         func matchesRequested(_ asset: MediaAssetRecord) -> Bool {
             if identifiers.contains(asset.localIdentifier) || requestedPhotoIDs.contains(asset.localIdentifier) {
                 return true
             }
             if !requestedPaths.isEmpty {
-                let assetPaths = Set(asset.archivePaths.map(ArchiveGrant.normalizedPath))
+                let assetPaths = Set(asset.archivePaths.map(BackupService.canonicalArchivePath))
                 if !assetPaths.isEmpty && !assetPaths.isDisjoint(with: requestedPaths) {
                     return true
                 }
@@ -1143,7 +1216,7 @@ final class DownloadCoordinator: ObservableObject {
             guard !identifier.isEmpty else { return }
             if identifier.hasPrefix("file:") {
                 let allowed = ArchiveAccess.paths(in: identifier)
-                    .filter { !protected.paths.contains(ArchiveGrant.normalizedPath($0)) }
+                    .filter { !protected.paths.contains(BackupService.canonicalArchivePath($0)) }
                 if !allowed.isEmpty { deletableMedia.insert("file:" + allowed.joined(separator: "\n")) }
             } else if !protected.photoIDs.contains(identifier) {
                 deletableMedia.insert(identifier)
@@ -1151,11 +1224,24 @@ final class DownloadCoordinator: ObservableObject {
         }
 
         for id in identifiers { appendDeletable(id) }
+        var matchedAssetIDs = Set<UUID>()
         if let fromNoteID, let sourceNote = note(forKey: fromNoteID) {
             for asset in sourceNote.mediaAssets where matchesRequested(asset) {
-                appendDeletable(asset.localIdentifier)
-                if !asset.localIdentifier.hasPrefix("file:"), let paths = asset.filesPaths, !paths.isEmpty {
-                    appendDeletable("file:" + paths.joined(separator: "\n"))
+                matchedAssetIDs.insert(asset.id)
+                let hasLocalFiles = asset.filesPaths?.isEmpty == false
+                if !asset.localIdentifier.hasPrefix("file:"), hasLocalFiles,
+                   await !photoLibrary.assetExistsLocally(asset.localIdentifier) {
+                    // Stale foreign Photos ID backed by restored local files: delete
+                    // local files cleanly without failing on Photos permission.
+                    deletableMedia.remove(asset.localIdentifier)
+                    if let paths = asset.filesPaths {
+                        appendDeletable("file:" + paths.joined(separator: "\n"))
+                    }
+                } else {
+                    appendDeletable(asset.localIdentifier)
+                    if !asset.localIdentifier.hasPrefix("file:"), let paths = asset.filesPaths, !paths.isEmpty {
+                        appendDeletable("file:" + paths.joined(separator: "\n"))
+                    }
                 }
             }
         }
@@ -1175,7 +1261,7 @@ final class DownloadCoordinator: ObservableObject {
             var changed = false
             if let index = notes.firstIndex(where: { $0.id == fromNoteID }) {
                 let before = notes[index].mediaAssets.count
-                notes[index].mediaAssets.removeAll(where: matchesRequested)
+                notes[index].mediaAssets.removeAll { matchesRequested($0) || matchedAssetIDs.contains($0.id) }
                 if notes[index].mediaAssets.count != before {
                     notes[index].updatedAt = Date()
                     changed = true
@@ -1214,7 +1300,7 @@ final class DownloadCoordinator: ObservableObject {
                 guard !identifier.isEmpty else { return }
                 if identifier.hasPrefix("file:") {
                     let allowed = ArchiveAccess.paths(in: identifier)
-                        .filter { !protectedPaths.contains(ArchiveGrant.normalizedPath($0)) }
+                        .filter { !protectedPaths.contains(BackupService.canonicalArchivePath($0)) }
                     if !allowed.isEmpty { media.insert("file:" + allowed.joined(separator: "\n")) }
                 } else if !protectedPhotoIDs.contains(identifier) {
                     media.insert(identifier)
@@ -1223,9 +1309,16 @@ final class DownloadCoordinator: ObservableObject {
             for id in additionalMedia { appendDeletable(id) }
             for note in current {
                 for asset in note.mediaAssets {
-                    appendDeletable(asset.localIdentifier)
-                    if !asset.localIdentifier.hasPrefix("file:"), let paths = asset.filesPaths, !paths.isEmpty {
+                    if !asset.localIdentifier.hasPrefix("file:"),
+                       let paths = asset.filesPaths, !paths.isEmpty,
+                       await !photoLibrary.assetExistsLocally(asset.localIdentifier) {
+                        media.remove(asset.localIdentifier)
                         appendDeletable("file:" + paths.joined(separator: "\n"))
+                    } else {
+                        appendDeletable(asset.localIdentifier)
+                        if !asset.localIdentifier.hasPrefix("file:"), let paths = asset.filesPaths, !paths.isEmpty {
+                            appendDeletable("file:" + paths.joined(separator: "\n"))
+                        }
                     }
                 }
                 for path in note.archiveTextPaths { appendDeletable("file:" + path) }
@@ -2393,14 +2486,14 @@ final class DownloadCoordinator: ObservableObject {
             identifiers
                 .filter { $0.hasPrefix("file:") }
                 .flatMap { ArchiveAccess.paths(in: $0) }
-                .map(ArchiveGrant.normalizedPath)
+                .map(BackupService.canonicalArchivePath)
         )
         func remaining(_ assets: [MediaAssetRecord]) -> [MediaAssetRecord] {
             assets.compactMap { asset in
                 var asset = asset
                 let originalPaths = asset.archivePaths
                 let survivingPaths = originalPaths.filter {
-                    !deletedPaths.contains(ArchiveGrant.normalizedPath($0))
+                    !deletedPaths.contains(BackupService.canonicalArchivePath($0))
                 }
                 if asset.localIdentifier.hasPrefix("file:") {
                     if identifiers.contains(asset.localIdentifier) || survivingPaths.isEmpty {
@@ -2410,17 +2503,17 @@ final class DownloadCoordinator: ObservableObject {
                         asset.filesPaths = survivingPaths
                         asset.localIdentifier = "file:" + survivingPaths.joined(separator: "\n")
                         if let reused = asset.reusedFilesPaths {
-                            let remainingReused = reused.filter { !deletedPaths.contains(ArchiveGrant.normalizedPath($0)) }
+                            let remainingReused = reused.filter { !deletedPaths.contains(BackupService.canonicalArchivePath($0)) }
                             asset.reusedFilesPaths = remainingReused.isEmpty ? nil : remainingReused
                         }
                     }
                     return asset
                 }
                 if let existingFiles = asset.filesPaths, !existingFiles.isEmpty {
-                    let remainingFiles = existingFiles.filter { !deletedPaths.contains(ArchiveGrant.normalizedPath($0)) }
+                    let remainingFiles = existingFiles.filter { !deletedPaths.contains(BackupService.canonicalArchivePath($0)) }
                     asset.filesPaths = remainingFiles.isEmpty ? nil : remainingFiles
                     if let reused = asset.reusedFilesPaths {
-                        let remainingReused = reused.filter { !deletedPaths.contains(ArchiveGrant.normalizedPath($0)) }
+                        let remainingReused = reused.filter { !deletedPaths.contains(BackupService.canonicalArchivePath($0)) }
                         asset.reusedFilesPaths = remainingReused.isEmpty ? nil : remainingReused
                     }
                 }
@@ -2610,18 +2703,35 @@ final class DownloadCoordinator: ObservableObject {
             return try await self.restoreBackup(document)
         }
         writes = Task { (try? await restore.value) != nil }
-        let outcome = try await restore.value
-        // A download or author repair may have advanced while either save was
-        // suspended. Flush the reconciled state before declaring completion.
-        guard await persist().value else {
-            throw BackupError.partialImport(alertMessage ?? L10n.text("backup.error.finalize"))
+        let outcome: (summary: BackupImportSummary, idRemap: [String: String])
+        do {
+            outcome = try await restore.value
+            // A download or author repair may have advanced while either save was
+            // suspended. Flush the reconciled state before declaring completion.
+            guard await persist().value else {
+                throw BackupError.partialImport(alertMessage ?? L10n.text("backup.error.finalize"))
+            }
+        } catch {
+            // Sweep any freshly extracted ZIP files that were not adopted by live notes.
+            if !document.verifiedRestoredPaths.isEmpty {
+                let referenced = Set(notes.flatMap(\.mediaAssets).flatMap(\.archivePaths).map(BackupService.canonicalArchivePath))
+                BackupService.cleanupOrphanRestoredFiles(document.verifiedRestoredPaths, keeping: referenced)
+            }
+            throw error
+        }
+        // Sweep any extracted files belonging to notes that were skipped (e.g. active downloads).
+        if !document.verifiedRestoredPaths.isEmpty {
+            let referenced = Set(notes.flatMap(\.mediaAssets).flatMap(\.archivePaths).map(BackupService.canonicalArchivePath))
+            BackupService.cleanupOrphanRestoredFiles(document.verifiedRestoredPaths, keeping: referenced)
         }
         applyLibraryBackupPreferences(document, idRemap: outcome.idRemap)
         await BackupService.shared.restoreAvatars(document.avatars)
         return outcome.summary
     }
 
-    private func restoreBackup(_ document: BackupDocument) async throws -> (summary: BackupImportSummary, idRemap: [String: String]) {
+    private func restoreBackup(
+        _ document: BackupDocument
+    ) async throws -> (summary: BackupImportSummary, idRemap: [String: String]) {
         guard document.version <= BackupDocument.currentVersion else {
             throw BackupError.unsupportedVersion(document.version)
         }
@@ -2636,7 +2746,7 @@ final class DownloadCoordinator: ObservableObject {
         }.compactMap { $0.noteKey ?? storedNote(from: $0)?.id }.map(BackupEntry.portableNoteKey))
 
         for value in document.notes {
-            let incoming = BackupEntry.redactedNote(value)
+            let incoming = BackupEntry.sanitizedNoteForImport(value, verifiedRestoredPaths: document.verifiedRestoredPaths)
             let incomingPortableKey = BackupEntry.portableNoteKey(incoming.id)
             guard !activeNoteIDs.contains(incomingPortableKey) else {
                 summary.notesSkipped += 1
@@ -2660,9 +2770,17 @@ final class DownloadCoordinator: ObservableObject {
                 if merged.noteID == nil, let incomingNoteID = NoteMediaReconciler.effectiveNoteID(of: incoming) {
                     merged.noteID = incomingNoteID
                 }
-                if !incoming.title.isEmpty { merged.title = incoming.title }
-                if !incoming.body.isEmpty { merged.body = incoming.body }
-                merged.metadata = Self.mergeMetadata(merged.metadata, incoming.metadata)
+                if document.isLegacyArchiveMetadata {
+                    // Legacy media ZIPs infer titles/authors from truncated folder names:
+                    // only backfill empty fields so richer existing metadata survives.
+                    if merged.title.isEmpty && !incoming.title.isEmpty { merged.title = incoming.title }
+                    if merged.body.isEmpty && !incoming.body.isEmpty { merged.body = incoming.body }
+                    merged.metadata = Self.mergeMetadata(incoming.metadata, merged.metadata)
+                } else {
+                    if !incoming.title.isEmpty { merged.title = incoming.title }
+                    if !incoming.body.isEmpty { merged.body = incoming.body }
+                    merged.metadata = Self.mergeMetadata(merged.metadata, incoming.metadata)
+                }
                 merged.mediaAssets = Self.mergeAssets(merged.mediaAssets, incoming.mediaAssets.filter { $0.localIdentifier != "file:" })
                 merged.sourceLink = Self.mergeSourceLink(merged.sourceLink, incoming.sourceLink)
                 merged.updatedAt = Date()

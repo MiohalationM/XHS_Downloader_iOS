@@ -533,7 +533,8 @@ enum NoteMediaReconciler {
     }
 
     private static func isUnresolvedPhotoRecord(_ record: MediaAssetRecord, presentPhotoIDs: Set<String>) -> Bool {
-        if record.localIdentifier == "file:" { return record.archivePaths.isEmpty }
+        if !record.archivePaths.isEmpty { return false }
+        if record.localIdentifier == "file:" { return true }
         if record.localIdentifier.hasPrefix("file:") { return false }
         if record.localIdentifier.isEmpty { return true }
         return !presentPhotoIDs.contains(record.localIdentifier)

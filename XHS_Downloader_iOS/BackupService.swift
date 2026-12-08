@@ -1,4 +1,9 @@
 import Foundation
+import Compression
+import CryptoKit
+import ImageIO
+import AVFoundation
+import Photos
 
 /// A backup never carries credentials (cookies, proxy passwords) or
 /// device-specific capabilities (security-scoped bookmarks) or volatile state
@@ -21,6 +26,21 @@ struct BackupDocument: Codable {
     var avatars: [BackupAvatar]
     var hiddenMediaIDs: [String]?
     var sortOrder: String?
+
+    /// Runtime-only metadata (excluded from serialized JSON): exact restored
+    /// archive paths extracted by `BackupService` during the current ZIP import.
+    /// Untrusted JSON imports always leave this empty so they can never bind
+    /// arbitrary or guessed paths on disk.
+    var verifiedRestoredPaths: Set<String> = []
+    /// Runtime-only flag set when notes were inferred from a legacy media-only
+    /// ZIP (no `backup.json`), so merging onto richer existing JSON metadata
+    /// does not overwrite full titles or author names with truncated folder names.
+    var isLegacyArchiveMetadata: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case version, exportedAt, tasks, notes, collections, likedNotes,
+             bookmarkedNotes, authorRemarks, settings, avatars, hiddenMediaIDs, sortOrder
+    }
 
     init(version: Int = BackupDocument.currentVersion,
          exportedAt: Date = Date(),
@@ -218,6 +238,33 @@ struct BackupEntry: Codable {
         return clean
     }
 
+    /// Sanitizes an incoming note during backup import. Arbitrary paths from
+    /// untrusted JSON files are stripped just like `redactedNote`; only files
+    /// explicitly verified and extracted by `BackupService` in `verifiedRestoredPaths`
+    /// survive (checked in O(1) memory with zero disk syscalls on `@MainActor`).
+    static func sanitizedNoteForImport(
+        _ note: StoredNote,
+        verifiedRestoredPaths: Set<String> = []
+    ) -> StoredNote {
+        var copy = redactedNote(note)
+        guard !verifiedRestoredPaths.isEmpty else { return copy }
+        copy.mediaAssets = note.mediaAssets.map { original in
+            var clean = redactedAsset(original)
+            let rawPaths = original.archivePaths
+            let verified = rawPaths.map(BackupService.canonicalArchivePath)
+            if !verified.isEmpty, verified.allSatisfy({ verifiedRestoredPaths.contains($0) }) {
+                clean.filesPaths = verified
+                if original.localIdentifier.isEmpty || original.localIdentifier.hasPrefix("file:") {
+                    clean.localIdentifier = "file:" + verified.joined(separator: "\n")
+                } else {
+                    clean.localIdentifier = original.localIdentifier
+                }
+            }
+            return clean
+        }
+        return copy
+    }
+
     /// Drops query and fragment, which is where `xsec_token`, `xsec_source` and
     /// tracking parameters live.
     static func redactedURL(_ value: String) -> String {
@@ -272,8 +319,9 @@ struct StorageUsage: Sendable {
     var previews: Int64 = 0
     var avatars: Int64 = 0
     var pending: Int64 = 0
+    var restored: Int64 = 0
 
-    var total: Int64 { previews + avatars + pending }
+    var total: Int64 { previews + avatars + pending + restored }
 }
 
 actor BackupService {
@@ -304,10 +352,107 @@ actor BackupService {
 
     // MARK: - Records
 
-    func exportJSON(tasks: [DownloadTaskRecord], library: BackupLibraryPayload) async throws -> URL {
-        let directory = try makeExportDirectory()
-        var succeeded = false
-        defer { if !succeeded { try? FileManager.default.removeItem(at: directory) } }
+    static let restoredArchivesRelativeMarker = "/Library/Application Support/XHSDownloader/RestoredArchives/"
+
+    nonisolated static var restoredArchivesRoot: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("XHSDownloader", isDirectory: true)
+            .appendingPathComponent("RestoredArchives", isDirectory: true)
+    }
+
+    /// Resolves a stored path inside `RestoredArchives` even if iOS rotated the
+    /// application container UUID across reinstalls or re-signing.
+    nonisolated static func rebasedRestoredArchiveURL(
+        for path: String,
+        restoredRoot: URL = BackupService.restoredArchivesRoot
+    ) -> URL? {
+        guard !path.isEmpty, !path.contains("\0") else { return nil }
+        let rootPath = ArchiveGrant.normalizedPath(restoredRoot.path)
+        let normalized = ArchiveGrant.normalizedPath(path)
+        if normalized.hasPrefix(rootPath + "/") {
+            return URL(fileURLWithPath: normalized)
+        }
+        let relative: String?
+        if let range = path.range(of: restoredArchivesRelativeMarker) {
+            relative = String(path[range.upperBound...])
+        } else if path.hasPrefix("RestoredArchives/") {
+            relative = String(path.dropFirst("RestoredArchives/".count))
+        } else {
+            relative = nil
+        }
+        guard let relative,
+              let safeRelative = sanitizeRelativeArchivePath(relative) else { return nil }
+        let candidate = restoredRoot.appendingPathComponent(safeRelative).standardizedFileURL
+        let candidatePath = ArchiveGrant.normalizedPath(candidate.path)
+        guard candidatePath.hasPrefix(rootPath + "/") else { return nil }
+        return URL(fileURLWithPath: candidatePath)
+    }
+
+    nonisolated static func verifiedRestoredPaths(_ paths: [String], allowedRoots: [URL]) -> [String] {
+        guard !paths.isEmpty else { return [] }
+        let fm = FileManager.default
+        var verified: [String] = []
+        for path in paths {
+            var matchedURL: URL?
+            for root in allowedRoots {
+                if let resolved = rebasedRestoredArchiveURL(for: path, restoredRoot: root) {
+                    matchedURL = resolved
+                    break
+                }
+            }
+            guard let url = matchedURL,
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true,
+                  fm.fileExists(atPath: url.path) else {
+                return []
+            }
+            verified.append(url.path)
+        }
+        return verified
+    }
+
+    nonisolated static func canonicalArchivePath(_ path: String) -> String {
+        rebasedRestoredArchiveURL(for: path)?.path ?? ArchiveGrant.normalizedPath(path)
+    }
+
+    nonisolated static func cleanupOrphanRestoredFiles(
+        _ candidates: Set<String>,
+        keeping referenced: Set<String>
+    ) {
+        guard !candidates.isEmpty else { return }
+        let fm = FileManager.default
+        var touchedDirs = Set<URL>()
+        for raw in candidates {
+            let canonical = canonicalArchivePath(raw)
+            guard !referenced.contains(canonical) else { continue }
+            let url = URL(fileURLWithPath: canonical)
+            try? fm.removeItem(at: url)
+            touchedDirs.insert(url.deletingLastPathComponent())
+        }
+        for dir in touchedDirs {
+            if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
+                try? fm.removeItem(at: dir)
+            }
+        }
+    }
+
+    nonisolated static func sanitizeRelativeArchivePath(_ raw: String) -> String? {
+        let unified = raw.replacingOccurrences(of: "\\", with: "/")
+        guard !unified.isEmpty, !unified.hasPrefix("/"), !unified.contains("\0") else { return nil }
+        let rawParts = unified.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        var clean: [String] = []
+        for part in rawParts {
+            if part.isEmpty || part == "." { continue }
+            if part == ".." { return nil }
+            if clean.isEmpty, part.contains(":") { return nil }
+            clean.append(part)
+        }
+        guard !clean.isEmpty else { return nil }
+        return clean.joined(separator: "/")
+    }
+
+    private func makeBackupDocument(tasks: [DownloadTaskRecord], library: BackupLibraryPayload) async -> BackupDocument {
         var document = BackupDocument(tasks: tasks.map(BackupEntry.make(from:)))
         // Notes go through the same redaction as task records: canonical URLs
         // lose their access tokens and archived absolute paths are dropped.
@@ -331,6 +476,14 @@ actor BackupService {
             document.settings = sanitizedSettings
         }
         document.avatars = await Self.collectAvatars(library.notes)
+        return document
+    }
+
+    func exportJSON(tasks: [DownloadTaskRecord], library: BackupLibraryPayload) async throws -> URL {
+        let directory = try makeExportDirectory()
+        var succeeded = false
+        defer { if !succeeded { try? FileManager.default.removeItem(at: directory) } }
+        let document = await makeBackupDocument(tasks: tasks, library: library)
         let data = try encoder.encode(document)
         let url = directory.appendingPathComponent("xhs-notes-\(Self.stamp()).json")
         try data.write(to: url, options: .atomic)
@@ -442,7 +595,33 @@ actor BackupService {
         let failures: [String]
     }
 
-    func exportArchive(_ notes: [StoredNote]) async throws -> ArchiveExport {
+    struct ArchiveMediaIndexEntry: Codable, Sendable {
+        var sourceMediaID: String?
+        var fileName: String
+        var isVideo: Bool
+        var isLive: Bool
+        var files: [String]
+    }
+
+    struct ArchiveNoteIndexEntry: Codable, Sendable {
+        var noteKey: String
+        var folder: String
+        var media: [ArchiveMediaIndexEntry]
+    }
+
+    struct ArchiveBackupIndex: Codable, Sendable {
+        var version: Int = 1
+        var notes: [ArchiveNoteIndexEntry]
+    }
+
+    static let archiveBackupJSONName = "backup.json"
+    static let archiveIndexJSONName = "archive-index.json"
+
+    func exportArchive(
+        _ notes: [StoredNote],
+        tasks: [DownloadTaskRecord] = [],
+        library: BackupLibraryPayload? = nil
+    ) async throws -> ArchiveExport {
         let directory = try makeExportDirectory()
         var succeeded = false
         defer { if !succeeded { try? FileManager.default.removeItem(at: directory) } }
@@ -451,9 +630,11 @@ actor BackupService {
         var manifest: [String] = ["file,note_id,source_media_id,is_video,is_live,component,bytes"]
         var used = Set<String>()
         var failures: [String] = []
+        var indexEntries: [ArchiveNoteIndexEntry] = []
 
         for note in notes {
             let folder = Self.folderName(for: note)
+            var noteMediaIndex: [ArchiveMediaIndexEntry] = []
             for asset in note.mediaAssets {
                 var assetScratch: URL?
                 defer {
@@ -509,10 +690,16 @@ actor BackupService {
                     failures.append(asset.fileName.isEmpty ? asset.localIdentifier : asset.fileName)
                 }
 
+                var writtenFiles: [String] = []
                 for item in exported {
-                    let base = folder + "/" + (asset.fileName.isEmpty ? item.url.lastPathComponent : asset.fileName)
+                    let rawLeaf = asset.fileName.isEmpty
+                        ? item.url.lastPathComponent
+                        : (asset.fileName as NSString).lastPathComponent
+                    let safeLeaf = Self.sanitizeBaseFileNamePreservingExtension(rawLeaf, fallback: item.url.lastPathComponent)
+                    let base = folder + "/" + safeLeaf
                     let name = Self.unique(base, in: &used, keepingExtensionOf: item.url)
                     try writer.add(file: item.url, name: name)
+                    writtenFiles.append(name)
                     manifest.append([
                         Self.escapeCSV(name),
                         Self.escapeCSV(note.noteID ?? ""),
@@ -522,6 +709,15 @@ actor BackupService {
                         item.isPairedVideo ? "pairedVideo" : (item.isVideo ? "video" : "photo"),
                         String(item.byteCount)
                     ].joined(separator: ","))
+                }
+                if !writtenFiles.isEmpty {
+                    noteMediaIndex.append(ArchiveMediaIndexEntry(
+                        sourceMediaID: asset.sourceMediaID,
+                        fileName: asset.fileName,
+                        isVideo: asset.isVideo,
+                        isLive: asset.isLive ?? false,
+                        files: writtenFiles
+                    ))
                 }
             }
             for path in note.archiveTextPaths {
@@ -540,6 +736,13 @@ actor BackupService {
                     try writer.add(data: Data(text.utf8), name: name)
                 }
             }
+            if !noteMediaIndex.isEmpty {
+                indexEntries.append(ArchiveNoteIndexEntry(
+                    noteKey: BackupEntry.portableNoteKey(note.id),
+                    folder: folder,
+                    media: noteMediaIndex
+                ))
+            }
         }
 
         // The manifest records what is actually inside, including omissions.
@@ -547,15 +750,47 @@ actor BackupService {
             manifest.append("# missing," + failures.map(Self.escapeCSV).joined(separator: ","))
         }
         try writer.add(data: Data(manifest.joined(separator: "\n").utf8), name: "manifest.csv")
+        if let library {
+            let document = await makeBackupDocument(tasks: tasks, library: library)
+            let backupData = try encoder.encode(document)
+            try writer.add(data: backupData, name: Self.archiveBackupJSONName)
+            let indexData = try encoder.encode(ArchiveBackupIndex(notes: indexEntries))
+            try writer.add(data: indexData, name: Self.archiveIndexJSONName)
+        }
         try writer.close()
         succeeded = true
         return ArchiveExport(url: zipURL, failures: failures)
     }
 
-    func importBackup(from url: URL) throws -> BackupDocument {
+    func importBackup(
+        from url: URL,
+        restoredRoot: URL? = nil
+    ) async throws -> BackupDocument {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
+        let targetRoot = restoredRoot ?? Self.restoredArchivesRoot
+        // Coordinate reading so cloud/third-party File Providers (iCloud Drive,
+        // OneDrive, SMB) materialize the file before we open a FileHandle.
+        let coordinatedURL: URL
+        if scoped {
+            var coordinatorError: NSError?
+            var resolved: URL?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinatorError) { readableURL in
+                resolved = readableURL
+            }
+            if let coordinatorError { throw coordinatorError }
+            coordinatedURL = resolved ?? url
+        } else {
+            coordinatedURL = url
+        }
+        if try Self.isZipFile(coordinatedURL) {
+            return try await importZipBackup(from: coordinatedURL, restoredRoot: targetRoot)
+        }
+        let data = try Data(contentsOf: coordinatedURL)
+        return try decodeBackupJSON(data)
+    }
+
+    private func decodeBackupJSON(_ data: Data) throws -> BackupDocument {
         guard let rawObject = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               !Set(rawObject.keys).isDisjoint(with: ["version", "tasks", "notes", "collections", "likedNotes", "settings"]) else {
             throw CocoaError(.fileReadCorruptFile)
@@ -565,6 +800,844 @@ actor BackupService {
             throw BackupError.unsupportedVersion(document.version)
         }
         return document
+    }
+
+    private static func isZipFile(_ url: URL) throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let magic = try handle.read(upToCount: 4) ?? Data()
+        if magic == Data([0x50, 0x4B, 0x03, 0x04]) || magic == Data([0x50, 0x4B, 0x05, 0x06]) {
+            return true
+        }
+        return false
+    }
+
+    private struct ManifestRow {
+        let file: String
+        let noteID: String
+        let sourceMediaID: String
+        let isVideo: Bool
+        let isLive: Bool
+        let component: String
+        let bytes: Int64
+    }
+
+    /// Restores either a full ZIP backup (`backup.json` + media originals) or a
+    /// legacy media-only ZIP exported by earlier versions (`manifest.csv` +
+    /// `<author>/<note>/caption.txt` + originals) so deleted-by-author notes
+    /// recover with their local media intact.
+    private func importZipBackup(from url: URL, restoredRoot: URL) async throws -> BackupDocument {
+        let reader = try ZipReader(url: url)
+        let fm = FileManager.default
+        try fm.createDirectory(at: restoredRoot, withIntermediateDirectories: true)
+
+        // Tolerate archives re-zipped inside a single wrapper directory on macOS/iOS Files.
+        let (prefix, entriesByPath) = Self.normalizedZipEntryMap(reader.entries)
+        _ = prefix
+
+        let stagingRoot = restoredRoot.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stagingRoot) }
+
+        var remainingBudget = ZipReader.maxTotalArchiveBytes
+
+        // Path A: Full ZIP backup carrying `backup.json` (+ optional `archive-index.json` / `manifest.csv`).
+        if let backupEntry = entriesByPath[Self.archiveBackupJSONName] {
+            let backupData = try reader.readData(entry: backupEntry, maxBytes: ZipReader.maxMetadataBytes)
+            var document = try decodeBackupJSON(backupData)
+
+            var indexMap: [String: [ArchiveMediaIndexEntry]] = [:]
+            if let indexEntry = entriesByPath[Self.archiveIndexJSONName],
+               let indexData = try? reader.readData(entry: indexEntry, maxBytes: ZipReader.maxMetadataBytes),
+               let index = try? decoder.decode(ArchiveBackupIndex.self, from: indexData) {
+                for item in index.notes {
+                    indexMap[BackupEntry.portableNoteKey(item.noteKey)] = item.media
+                }
+            }
+
+            let manifestRows = try Self.readManifestRows(reader: reader, entriesByPath: entriesByPath)
+            let rowsByNoteID = Dictionary(grouping: manifestRows.filter { !$0.noteID.isEmpty }, by: \.noteID)
+            let rowsByFolder = Dictionary(grouping: manifestRows) { Self.parentDirectory(of: $0.file) }
+
+            let presentPhotoIDs = Self.existingPhotoIdentifiers(
+                for: document.notes.flatMap(\.mediaAssets).map(\.localIdentifier)
+            )
+            var usedNamesByFolder: [String: Set<String>] = [:]
+            var stagedCommits: [(stagingDir: URL, targetDir: URL)] = []
+            var committedDirs = Set<URL>()
+            var allRestoredPaths = Set<String>()
+
+            for noteIdx in document.notes.indices {
+                var note = document.notes[noteIdx]
+                let noteKey = BackupEntry.portableNoteKey(note.id)
+                let folderHash = Self.stableFolderKey(for: noteKey)
+                let noteStagingDir = stagingRoot.appendingPathComponent(folderHash, isDirectory: true)
+                let noteTargetDir = restoredRoot.appendingPathComponent(folderHash, isDirectory: true)
+                var usedNames = usedNamesByFolder[folderHash] ?? []
+                var extractedAny = false
+
+                if let indexedMedia = indexMap[noteKey], !indexedMedia.isEmpty {
+                    var restoredAssets: [MediaAssetRecord] = []
+                    var claimedOriginals = Set<Int>()
+                    for mediaItem in indexedMedia {
+                        let extracted = try Self.extractEntryPaths(
+                            mediaItem.files,
+                            from: reader,
+                            entriesByPath: entriesByPath,
+                            stagingDir: noteStagingDir,
+                            targetDir: noteTargetDir,
+                            usedNames: &usedNames,
+                            remainingBudget: &remainingBudget
+                        )
+                        guard !extracted.isEmpty else { continue }
+                        extractedAny = true
+                        let finalPaths = extracted.map(\.targetPath)
+                        let stagedURLs = extracted.map(\.stagingURL)
+                        var record = await Self.makeRestoredMediaAsset(
+                            sourceMediaID: mediaItem.sourceMediaID?.nilIfEmpty,
+                            fileName: mediaItem.fileName,
+                            isVideo: mediaItem.isVideo,
+                            isLive: mediaItem.isLive,
+                            finalPaths: finalPaths,
+                            stagedURLs: stagedURLs,
+                            createdAt: note.createdAt
+                        )
+                        // Only retain an existing Photos localIdentifier if that PHAsset
+                        // actually exists on THIS device; otherwise keep the restored
+                        // `file:` identifier so stale foreign IDs never block deletion.
+                        if let existingIdx = Self.matchingOriginalAssetIndex(
+                            for: mediaItem,
+                            in: note.mediaAssets,
+                            claimed: &claimedOriginals
+                        ) {
+                            let existing = note.mediaAssets[existingIdx]
+                            if !existing.localIdentifier.isEmpty,
+                               !existing.localIdentifier.hasPrefix("file:"),
+                               presentPhotoIDs.contains(existing.localIdentifier) {
+                                record.localIdentifier = existing.localIdentifier
+                            }
+                            if record.pixelWidth == nil { record.pixelWidth = existing.pixelWidth }
+                            if record.pixelHeight == nil { record.pixelHeight = existing.pixelHeight }
+                        }
+                        restoredAssets.append(record)
+                        allRestoredPaths.formUnion(finalPaths.map(Self.canonicalArchivePath))
+                    }
+                    if !restoredAssets.isEmpty {
+                        note.mediaAssets = Self.mergeRestoredAssets(
+                            existing: note.mediaAssets,
+                            restored: restoredAssets,
+                            presentPhotoIDs: presentPhotoIDs
+                        )
+                    }
+                } else {
+                    let expectedFolder = Self.folderName(for: note)
+                    let matchingRows = (note.noteID.flatMap { rowsByNoteID[$0] }) ?? rowsByFolder[expectedFolder] ?? []
+                    if !matchingRows.isEmpty {
+                        let restoredAssets = try await Self.extractGroupedManifestAssets(
+                            rows: matchingRows,
+                            from: reader,
+                            entriesByPath: entriesByPath,
+                            stagingDir: noteStagingDir,
+                            targetDir: noteTargetDir,
+                            usedNames: &usedNames,
+                            createdAt: note.createdAt,
+                            remainingBudget: &remainingBudget
+                        )
+                        if !restoredAssets.isEmpty {
+                            extractedAny = true
+                            for asset in restoredAssets {
+                                allRestoredPaths.formUnion(asset.archivePaths.map(Self.canonicalArchivePath))
+                            }
+                            note.mediaAssets = Self.mergeRestoredAssets(
+                                existing: note.mediaAssets,
+                                restored: restoredAssets,
+                                presentPhotoIDs: presentPhotoIDs
+                            )
+                        }
+                    }
+                }
+
+                usedNamesByFolder[folderHash] = usedNames
+                if extractedAny, committedDirs.insert(noteTargetDir).inserted {
+                    stagedCommits.append((noteStagingDir, noteTargetDir))
+                }
+                document.notes[noteIdx] = note
+            }
+
+            try Self.commitStagedDirectories(stagedCommits)
+            document.verifiedRestoredPaths = allRestoredPaths
+            document.isLegacyArchiveMetadata = false
+            return document
+        }
+
+        // Path B: Legacy ZIP archive (`manifest.csv` + `<author>/<note>/media` + `<author>/<note>/caption.txt`).
+        let manifestRows = try Self.readManifestRows(reader: reader, entriesByPath: entriesByPath)
+        let rowsByFolder = Dictionary(grouping: manifestRows) { Self.parentDirectory(of: $0.file) }
+
+        // Also discover text-only note folders containing `caption.txt` with no media rows.
+        var allFolders = Set(rowsByFolder.keys).filter { !$0.isEmpty }
+        for path in entriesByPath.keys where path.lowercased().hasSuffix("/caption.txt") {
+            let folder = Self.parentDirectory(of: path)
+            if !folder.isEmpty { allFolders.insert(folder) }
+        }
+        guard !allFolders.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+
+        var restoredNotes: [StoredNote] = []
+        var usedNamesByFolder: [String: Set<String>] = [:]
+        var stagedCommits: [(stagingDir: URL, targetDir: URL)] = []
+        var committedDirs = Set<URL>()
+        var allRestoredPaths = Set<String>()
+
+        for folder in allFolders.sorted() {
+            let rows = rowsByFolder[folder] ?? []
+            let inferred = Self.inferLegacyMetadata(folder: folder, rows: rows, reader: reader, entriesByPath: entriesByPath)
+            let noteKey = inferred.noteID.map { "note:\($0)" } ?? "archive:\(Self.stableFolderKey(for: folder))"
+            let folderHash = Self.stableFolderKey(for: noteKey)
+            let noteStagingDir = stagingRoot.appendingPathComponent(folderHash, isDirectory: true)
+            let noteTargetDir = restoredRoot.appendingPathComponent(folderHash, isDirectory: true)
+            var usedNames = usedNamesByFolder[folderHash] ?? []
+
+            let mediaAssets = try await Self.extractGroupedManifestAssets(
+                rows: rows,
+                from: reader,
+                entriesByPath: entriesByPath,
+                stagingDir: noteStagingDir,
+                targetDir: noteTargetDir,
+                usedNames: &usedNames,
+                createdAt: inferred.createdAt,
+                remainingBudget: &remainingBudget
+            )
+            usedNamesByFolder[folderHash] = usedNames
+            if !mediaAssets.isEmpty {
+                for asset in mediaAssets {
+                    allRestoredPaths.formUnion(asset.archivePaths.map(Self.canonicalArchivePath))
+                }
+                if committedDirs.insert(noteTargetDir).inserted {
+                    stagedCommits.append((noteStagingDir, noteTargetDir))
+                }
+            }
+            guard !mediaAssets.isEmpty || !inferred.body.isEmpty || !inferred.title.isEmpty else { continue }
+
+            let canonicalURL = inferred.noteID.map { "https://www.xiaohongshu.com/explore/\($0)" } ?? ""
+            let note = StoredNote(
+                id: noteKey,
+                noteID: inferred.noteID,
+                canonicalURL: canonicalURL,
+                title: inferred.title,
+                body: inferred.body,
+                metadata: inferred.metadata,
+                createdAt: inferred.createdAt,
+                updatedAt: Date(),
+                mediaAssets: mediaAssets,
+                informationOnly: mediaAssets.isEmpty
+            )
+            restoredNotes.append(note)
+        }
+
+        guard !restoredNotes.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try Self.commitStagedDirectories(stagedCommits)
+        var doc = BackupDocument(notes: restoredNotes)
+        doc.verifiedRestoredPaths = allRestoredPaths
+        doc.isLegacyArchiveMetadata = true
+        return doc
+    }
+
+    private static func existingPhotoIdentifiers(for identifiers: [String]) -> Set<String> {
+        let candidates = Array(Set(identifiers.filter { !$0.isEmpty && !$0.hasPrefix("file:") }))
+        guard !candidates.isEmpty else { return [] }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return [] }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: candidates, options: nil)
+        var found = Set<String>()
+        fetched.enumerateObjects { asset, _, _ in
+            found.insert(asset.localIdentifier)
+        }
+        return found
+    }
+
+    private static func normalizedZipEntryMap(_ entries: [ZipReader.Entry]) -> (prefix: String, map: [String: ZipReader.Entry]) {
+        var filtered: [(String, ZipReader.Entry)] = []
+        for entry in entries {
+            guard let clean = sanitizeRelativeArchivePath(entry.name) else { continue }
+            if clean == "__MACOSX" || clean.hasPrefix("__MACOSX/") { continue }
+            let last = (clean as NSString).lastPathComponent
+            if last.hasPrefix("._") || last == ".DS_Store" { continue }
+            filtered.append((clean, entry))
+        }
+        let map = Dictionary(filtered, uniquingKeysWith: { first, _ in first })
+        if map[archiveBackupJSONName] != nil || map["manifest.csv"] != nil {
+            return ("", map)
+        }
+        let firstComponents = Set(filtered.compactMap { $0.0.split(separator: "/").first.map(String.init) })
+        if firstComponents.count == 1, let wrapper = firstComponents.first {
+            let prefix = wrapper + "/"
+            var unwrapped: [String: ZipReader.Entry] = [:]
+            for (path, entry) in filtered where path.hasPrefix(prefix) {
+                let tail = String(path.dropFirst(prefix.count))
+                if !tail.isEmpty, unwrapped[tail] == nil {
+                    unwrapped[tail] = entry
+                }
+            }
+            if unwrapped[archiveBackupJSONName] != nil || unwrapped["manifest.csv"] != nil {
+                return (prefix, unwrapped)
+            }
+        }
+        return ("", map)
+    }
+
+    private static func readManifestRows(reader: ZipReader, entriesByPath: [String: ZipReader.Entry]) throws -> [ManifestRow] {
+        guard let manifestEntry = entriesByPath["manifest.csv"] else {
+            return []
+        }
+        let data = try reader.readData(entry: manifestEntry, maxBytes: ZipReader.maxMetadataBytes)
+        guard let rawText = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let text = rawText.hasPrefix("\u{FEFF}") ? String(rawText.dropFirst()) : rawText
+        let parsedRows = parseCSV(text)
+        guard parsedRows.count > 1 else { return [] }
+        var rows: [ManifestRow] = []
+        for fields in parsedRows.dropFirst() {
+            guard fields.count >= 7 else { continue }
+            let rawFile = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawFile.isEmpty || rawFile == "# missing" { continue }
+            // Preserve valid `#`-prefixed XHS author folders (e.g. `#穿搭博主/...`)
+            // while still skipping actual comment rows that match no ZIP entry.
+            let file = resolveManifestPath(rawFile, entriesByPath: entriesByPath)
+            if rawFile.hasPrefix("#") && entriesByPath[file] == nil { continue }
+            let noteID = unescapeCSVFormula(fields[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceMediaID = unescapeCSVFormula(fields[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let isVideo = fields[3].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            let isLive = fields[4].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            let component = fields[5].trimmingCharacters(in: .whitespacesAndNewlines)
+            let bytes = Int64(fields[6].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            rows.append(ManifestRow(
+                file: file,
+                noteID: noteID,
+                sourceMediaID: sourceMediaID,
+                isVideo: isVideo,
+                isLive: isLive,
+                component: component,
+                bytes: bytes
+            ))
+        }
+        return rows
+    }
+
+    private static func resolveManifestPath(_ raw: String, entriesByPath: [String: ZipReader.Entry]) -> String {
+        if let clean = sanitizeRelativeArchivePath(raw), entriesByPath[clean] != nil {
+            return clean
+        }
+        let unescaped = unescapeCSVFormula(raw)
+        if let clean = sanitizeRelativeArchivePath(unescaped), entriesByPath[clean] != nil {
+            return clean
+        }
+        return sanitizeRelativeArchivePath(unescaped) ?? raw
+    }
+
+    private static func unescapeCSVFormula(_ value: String) -> String {
+        if value.count >= 2, value.first == "'", let second = value.dropFirst().first, "=+-@\t\r".contains(second) {
+            return String(value.dropFirst())
+        }
+        return value
+    }
+
+    internal static func parseCSV(_ input: String) -> [[String]] {
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field = ""
+        var inQuotes = false
+        let chars = Array(input)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if inQuotes {
+                if c == "\"" {
+                    if i + 1 < chars.count && chars[i + 1] == "\"" {
+                        field.append("\"")
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    field.append(c)
+                }
+            } else {
+                if c == "\"" && field.isEmpty {
+                    inQuotes = true
+                } else if c == "," {
+                    row.append(field)
+                    field = ""
+                } else if c == "\r" {
+                    if i + 1 < chars.count && chars[i + 1] == "\n" { i += 1 }
+                    row.append(field)
+                    rows.append(row)
+                    row = []
+                    field = ""
+                } else if c == "\n" {
+                    row.append(field)
+                    rows.append(row)
+                    row = []
+                    field = ""
+                } else {
+                    field.append(c)
+                }
+            }
+            i += 1
+        }
+        if !field.isEmpty || !row.isEmpty {
+            row.append(field)
+            rows.append(row)
+        }
+        return rows
+    }
+
+    private static func parentDirectory(of path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return "" }
+        return String(path[..<slash])
+    }
+
+    private static func stableFolderKey(for key: String) -> String {
+        let digest = SHA256.hash(data: Data(key.utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private struct ExtractedFile {
+        let stagingURL: URL
+        let targetPath: String
+    }
+
+    private static func extractEntryPaths(
+        _ paths: [String],
+        from reader: ZipReader,
+        entriesByPath: [String: ZipReader.Entry],
+        stagingDir: URL,
+        targetDir: URL,
+        usedNames: inout Set<String>,
+        remainingBudget: inout UInt64
+    ) throws -> [ExtractedFile] {
+        var result: [ExtractedFile] = []
+        for rawPath in paths {
+            let key = resolveManifestPath(rawPath, entriesByPath: entriesByPath)
+            guard let entry = entriesByPath[key] else { continue }
+            let rawName = (key as NSString).lastPathComponent
+            let safeName = safeExtractedFilename(rawName, used: &usedNames)
+            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            let stagingURL = stagingDir.appendingPathComponent(safeName)
+            try reader.extract(entry: entry, to: stagingURL, remainingBudget: &remainingBudget)
+            let targetPath = targetDir.appendingPathComponent(safeName).path
+            result.append(ExtractedFile(stagingURL: stagingURL, targetPath: targetPath))
+        }
+        return result
+    }
+
+    private static func sanitizeBaseFileNamePreservingExtension(_ raw: String, fallback: String) -> String {
+        let leaf = (raw as NSString).lastPathComponent
+        let rawExt = (leaf as NSString).pathExtension
+        let safeExt = String(rawExt.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.prefix(10))
+        let rawStem = rawExt.isEmpty ? leaf : (leaf as NSString).deletingPathExtension
+        let sanitizedStem = FileArchiver.directoryComponent(rawStem, fallback: (fallback as NSString).deletingPathExtension.nilIfEmpty ?? "media")
+        let maxStemChars = max(1, 70 - safeExt.count)
+        let maxStemBytes = max(16, 165 - safeExt.utf8.count)
+        var trimmedStem = String(sanitizedStem.prefix(maxStemChars))
+        while trimmedStem.utf8.count > maxStemBytes && trimmedStem.count > 1 {
+            trimmedStem.removeLast()
+        }
+        return safeExt.isEmpty ? trimmedStem : "\(trimmedStem).\(safeExt)"
+    }
+
+    private static func safeExtractedFilename(_ raw: String, used: inout Set<String>) -> String {
+        let sanitized = sanitizeBaseFileNamePreservingExtension(raw, fallback: "media")
+        let ext = (sanitized as NSString).pathExtension
+        let stem = ext.isEmpty ? sanitized : (sanitized as NSString).deletingPathExtension
+        var candidate = sanitized
+        var counter = 2
+        while !used.insert(candidate.lowercased()).inserted {
+            candidate = ext.isEmpty ? "\(stem)_\(counter)" : "\(stem)_\(counter).\(ext)"
+            counter += 1
+        }
+        return candidate
+    }
+
+    private static func normalizedLiveStem(of filePath: String) -> String {
+        let leaf = (filePath as NSString).lastPathComponent
+        var stem = (leaf as NSString).deletingPathExtension.lowercased()
+        if stem.hasSuffix("_motion") {
+            stem = String(stem.dropLast("_motion".count))
+        }
+        return stem
+    }
+
+    private static func extractGroupedManifestAssets(
+        rows: [ManifestRow],
+        from reader: ZipReader,
+        entriesByPath: [String: ZipReader.Entry],
+        stagingDir: URL,
+        targetDir: URL,
+        usedNames: inout Set<String>,
+        createdAt: Date,
+        remainingBudget: inout UInt64
+    ) async throws -> [MediaAssetRecord] {
+        struct MediaGroup {
+            var sourceMediaID: String?
+            var isVideo: Bool
+            var isLive: Bool
+            var hasStill: Bool
+            var hasPairedMotion: Bool
+            var primaryFileName: String
+            var stem: String
+            var files: [String]
+        }
+        var groups: [MediaGroup] = []
+        var indexBySourceID: [String: Int] = [:]
+
+        for row in rows {
+            let rowStem = normalizedLiveStem(of: row.file)
+            if row.component == "pairedVideo" {
+                if !row.sourceMediaID.isEmpty, let existingIdx = indexBySourceID[row.sourceMediaID],
+                   !groups[existingIdx].hasPairedMotion {
+                    groups[existingIdx].files.append(row.file)
+                    groups[existingIdx].isLive = true
+                    groups[existingIdx].hasPairedMotion = true
+                    continue
+                }
+                if let stemMatch = groups.firstIndex(where: {
+                    !$0.isVideo && $0.hasStill && !$0.hasPairedMotion && !$0.stem.isEmpty && $0.stem == rowStem
+                        && (row.sourceMediaID.isEmpty || $0.sourceMediaID == nil || $0.sourceMediaID == row.sourceMediaID)
+                }) {
+                    groups[stemMatch].files.append(row.file)
+                    groups[stemMatch].isLive = true
+                    groups[stemMatch].hasPairedMotion = true
+                    continue
+                }
+                if let lastIdx = groups.indices.last,
+                   !groups[lastIdx].isVideo,
+                   groups[lastIdx].isLive,
+                   groups[lastIdx].hasStill,
+                   !groups[lastIdx].hasPairedMotion,
+                   (row.sourceMediaID.isEmpty || groups[lastIdx].sourceMediaID == nil || groups[lastIdx].sourceMediaID == row.sourceMediaID) {
+                    groups[lastIdx].files.append(row.file)
+                    groups[lastIdx].hasPairedMotion = true
+                    continue
+                }
+            }
+            if row.component == "photo" {
+                if !row.sourceMediaID.isEmpty, let existingIdx = indexBySourceID[row.sourceMediaID],
+                   groups[existingIdx].hasPairedMotion, !groups[existingIdx].hasStill {
+                    groups[existingIdx].files.insert(row.file, at: 0)
+                    groups[existingIdx].isVideo = false
+                    groups[existingIdx].hasStill = true
+                    groups[existingIdx].primaryFileName = (row.file as NSString).lastPathComponent
+                    continue
+                }
+                if row.isLive, let stemMatch = groups.firstIndex(where: {
+                    !$0.isVideo && $0.hasPairedMotion && !$0.hasStill && !$0.stem.isEmpty && $0.stem == rowStem
+                        && (row.sourceMediaID.isEmpty || $0.sourceMediaID == nil || $0.sourceMediaID == row.sourceMediaID)
+                }) {
+                    groups[stemMatch].files.insert(row.file, at: 0)
+                    groups[stemMatch].isVideo = false
+                    groups[stemMatch].hasStill = true
+                    groups[stemMatch].primaryFileName = (row.file as NSString).lastPathComponent
+                    continue
+                }
+            }
+            let fileName = (row.file as NSString).lastPathComponent
+            let isPairedMotion = row.component == "pairedVideo"
+            let isStandaloneVideo = row.component == "video" || (row.isVideo && !isPairedMotion)
+            let group = MediaGroup(
+                sourceMediaID: row.sourceMediaID.nilIfEmpty,
+                isVideo: isStandaloneVideo,
+                isLive: row.isLive || isPairedMotion,
+                hasStill: !isStandaloneVideo && !isPairedMotion,
+                hasPairedMotion: isPairedMotion,
+                primaryFileName: fileName,
+                stem: rowStem,
+                files: [row.file]
+            )
+            if let sourceID = group.sourceMediaID, indexBySourceID[sourceID] == nil {
+                indexBySourceID[sourceID] = groups.count
+            }
+            groups.append(group)
+        }
+
+        var assets: [MediaAssetRecord] = []
+        for group in groups {
+            let extracted = try extractEntryPaths(
+                group.files,
+                from: reader,
+                entriesByPath: entriesByPath,
+                stagingDir: stagingDir,
+                targetDir: targetDir,
+                usedNames: &usedNames,
+                remainingBudget: &remainingBudget
+            )
+            guard !extracted.isEmpty else { continue }
+            let record = await makeRestoredMediaAsset(
+                sourceMediaID: group.sourceMediaID,
+                fileName: group.primaryFileName,
+                isVideo: group.isVideo,
+                isLive: group.isLive && extracted.count >= 2,
+                finalPaths: extracted.map(\.targetPath),
+                stagedURLs: extracted.map(\.stagingURL),
+                createdAt: createdAt
+            )
+            assets.append(record)
+        }
+        return assets
+    }
+
+    private static func makeRestoredMediaAsset(
+        sourceMediaID: String?,
+        fileName: String,
+        isVideo: Bool,
+        isLive: Bool,
+        finalPaths: [String],
+        stagedURLs: [URL],
+        createdAt: Date
+    ) async -> MediaAssetRecord {
+        let dims = await probeDimensions(of: stagedURLs, isVideo: isVideo)
+        let totalBytes = stagedURLs.reduce(Int64(0)) { $0 + byteCount(of: $1) }
+        var record = MediaAssetRecord(
+            localIdentifier: "file:" + finalPaths.joined(separator: "\n"),
+            fileName: fileName.isEmpty ? (stagedURLs.first?.lastPathComponent ?? "media") : fileName,
+            isVideo: isVideo,
+            pixelWidth: dims?.width,
+            pixelHeight: dims?.height,
+            byteCount: totalBytes > 0 ? totalBytes : nil,
+            createdAt: createdAt
+        )
+        record.sourceMediaID = sourceMediaID
+        record.filesPaths = finalPaths
+        record.isLive = isLive ? true : nil
+        return record
+    }
+
+    private static func probeDimensions(of urls: [URL], isVideo: Bool) async -> (width: Int, height: Int)? {
+        if !isVideo {
+            for url in urls where !MediaFileValidator.isVideoFile(url) {
+                if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                   let w = props[kCGImagePropertyPixelWidth] as? Int,
+                   let h = props[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 {
+                    let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
+                    if [5, 6, 7, 8].contains(orientation) {
+                        return (h, w)
+                    }
+                    return (w, h)
+                }
+            }
+        }
+        for url in urls where MediaFileValidator.isVideoFile(url) {
+            let asset = AVURLAsset(url: url)
+            if let track = try? await asset.loadTracks(withMediaType: .video).first,
+               let natural = try? await track.load(.naturalSize),
+               let transform = try? await track.load(.preferredTransform) {
+                let transformed = natural.applying(transform)
+                let w = Int(abs(transformed.width).rounded())
+                let h = Int(abs(transformed.height).rounded())
+                if w > 0, h > 0 { return (w, h) }
+            }
+        }
+        return nil
+    }
+
+    private static func matchingOriginalAssetIndex(
+        for item: ArchiveMediaIndexEntry,
+        in existing: [MediaAssetRecord],
+        claimed: inout Set<Int>
+    ) -> Int? {
+        if let sourceID = item.sourceMediaID?.nilIfEmpty,
+           let idx = existing.indices.first(where: {
+               !claimed.contains($0) && existing[$0].sourceMediaID == sourceID && existing[$0].isVideo == item.isVideo
+           }) {
+            claimed.insert(idx)
+            return idx
+        }
+        if !item.fileName.isEmpty,
+           let idx = existing.indices.first(where: {
+               !claimed.contains($0)
+                   && existing[$0].fileName.caseInsensitiveCompare(item.fileName) == .orderedSame
+                   && existing[$0].isVideo == item.isVideo
+                   && (item.sourceMediaID == nil || existing[$0].sourceMediaID == nil || existing[$0].sourceMediaID == item.sourceMediaID)
+           }) {
+            claimed.insert(idx)
+            return idx
+        }
+        return nil
+    }
+
+    private static func mergeRestoredAssets(
+        existing: [MediaAssetRecord],
+        restored: [MediaAssetRecord],
+        presentPhotoIDs: Set<String>
+    ) -> [MediaAssetRecord] {
+        // Keep only non-empty, non-bare-"file:" records from backup.json.
+        var result = existing.filter { !$0.localIdentifier.isEmpty && $0.localIdentifier != "file:" }
+        let initialCount = result.count
+        var claimed = Set<Int>()
+
+        for asset in restored {
+            var matchedIdx: Int?
+            if !asset.localIdentifier.isEmpty && !asset.localIdentifier.hasPrefix("file:") {
+                matchedIdx = (0..<initialCount).first(where: {
+                    !claimed.contains($0) && result[$0].localIdentifier == asset.localIdentifier
+                })
+            }
+            if matchedIdx == nil, let sourceID = asset.sourceMediaID?.nilIfEmpty {
+                matchedIdx = (0..<initialCount).first(where: {
+                    !claimed.contains($0) && result[$0].sourceMediaID == sourceID && result[$0].isVideo == asset.isVideo
+                })
+            }
+            if matchedIdx == nil, !asset.fileName.isEmpty {
+                matchedIdx = (0..<initialCount).first(where: {
+                    !claimed.contains($0)
+                        && result[$0].isVideo == asset.isVideo
+                        && result[$0].fileName.caseInsensitiveCompare(asset.fileName) == .orderedSame
+                        && (asset.sourceMediaID == nil || result[$0].sourceMediaID == nil || result[$0].sourceMediaID == asset.sourceMediaID)
+                })
+            }
+            if let idx = matchedIdx {
+                claimed.insert(idx)
+                var merged = result[idx]
+                merged.filesPaths = asset.filesPaths
+                if merged.localIdentifier.isEmpty || merged.localIdentifier == "file:"
+                    || (!merged.localIdentifier.hasPrefix("file:") && !presentPhotoIDs.contains(merged.localIdentifier)) {
+                    merged.localIdentifier = asset.localIdentifier
+                }
+                if merged.sourceMediaID == nil { merged.sourceMediaID = asset.sourceMediaID }
+                if merged.pixelWidth == nil { merged.pixelWidth = asset.pixelWidth }
+                if merged.pixelHeight == nil { merged.pixelHeight = asset.pixelHeight }
+                if merged.byteCount == nil { merged.byteCount = asset.byteCount }
+                if merged.isLive == nil { merged.isLive = asset.isLive }
+                result[idx] = merged
+            } else {
+                result.append(asset)
+            }
+        }
+        return result
+    }
+
+    private struct InferredLegacyNote {
+        let noteID: String?
+        let title: String
+        let body: String
+        let metadata: NoteMetadata
+        let createdAt: Date
+    }
+
+    private static func inferLegacyMetadata(
+        folder: String,
+        rows: [ManifestRow],
+        reader: ZipReader,
+        entriesByPath: [String: ZipReader.Entry]
+    ) -> InferredLegacyNote {
+        let parts = folder.split(separator: "/").map(String.init)
+        let authorDir = parts.count >= 2 ? parts[0] : ""
+        let noteDir = parts.last ?? folder
+
+        // 1. Note ID from manifest.csv first, falling back to trailing 24-hex suffix on folder name.
+        var noteID = rows.first(where: { !$0.noteID.isEmpty })?.noteID
+        if noteID == nil {
+            if noteDir.count == 24, isHex24(noteDir) {
+                noteID = noteDir
+            } else if let underscore = noteDir.lastIndex(of: "_") {
+                let tail = String(noteDir[noteDir.index(after: underscore)...])
+                if isHex24(tail) { noteID = tail }
+            }
+        }
+
+        // 2. Title from noteDir minus trailing `_<noteID>`.
+        var title = noteDir
+        if let id = noteID {
+            if title == id {
+                title = ""
+            } else if title.hasSuffix("_" + id) {
+                title = String(title.dropLast(id.count + 1))
+            }
+        }
+
+        // 3. Author name & userId from `<userName>_<userId>`.
+        var userName: String?
+        var userId: String?
+        var profileURL: URL?
+        if !authorDir.isEmpty && authorDir != "unknown-author" {
+            if let underscore = authorDir.lastIndex(of: "_") {
+                let tail = String(authorDir[authorDir.index(after: underscore)...])
+                if isHex24(tail) {
+                    userId = tail
+                    let namePart = String(authorDir[..<underscore]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !namePart.isEmpty { userName = namePart }
+                    profileURL = URL(string: "https://www.xiaohongshu.com/user/profile/\(tail)")
+                } else {
+                    userName = authorDir
+                }
+            } else if isHex24(authorDir) {
+                userId = authorDir
+                profileURL = URL(string: "https://www.xiaohongshu.com/user/profile/\(authorDir)")
+            } else {
+                userName = authorDir
+            }
+        }
+
+        // 4. Body from `<folder>/caption.txt`, falling back to any `.txt` / `.md` caption in `<folder>/`.
+        var body = ""
+        if let captionEntry = entriesByPath[folder + "/caption.txt"],
+           let data = try? reader.readData(entry: captionEntry, maxBytes: ZipReader.maxMetadataBytes),
+           let text = String(data: data, encoding: .utf8) {
+            body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            let folderPrefix = folder + "/"
+            let textCandidate = entriesByPath.keys.sorted().first { key in
+                guard key.hasPrefix(folderPrefix) else { return false }
+                let rest = String(key.dropFirst(folderPrefix.count))
+                guard !rest.contains("/") else { return false }
+                let ext = (rest as NSString).pathExtension.lowercased()
+                return ext == "txt" || ext == "md"
+            }
+            if let key = textCandidate,
+               let entry = entriesByPath[key],
+               let data = try? reader.readData(entry: entry, maxBytes: ZipReader.maxMetadataBytes),
+               let text = String(data: data, encoding: .utf8) {
+                body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        // 5. Timestamp from earliest entry's DOS modification time (if valid).
+        let dates: [Date] = rows.compactMap { entriesByPath[$0.file]?.modifiedAt }
+        let createdAt = dates.min() ?? entriesByPath[folder + "/caption.txt"]?.modifiedAt ?? Date()
+
+        let metadata = NoteMetadata(userName: userName, userId: userId, profileURL: profileURL)
+        return InferredLegacyNote(noteID: noteID, title: title, body: body, metadata: metadata, createdAt: createdAt)
+    }
+
+    private static func isHex24(_ value: String) -> Bool {
+        guard value.count == 24 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57) ||
+            (scalar.value >= 65 && scalar.value <= 70) ||
+            (scalar.value >= 97 && scalar.value <= 102)
+        }
+    }
+
+    private static func commitStagedDirectories(_ commits: [(stagingDir: URL, targetDir: URL)]) throws {
+        let fm = FileManager.default
+        for (stagingDir, targetDir) in commits {
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            let files = (try? fm.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil)) ?? []
+            for file in files {
+                let destination = targetDir.appendingPathComponent(file.lastPathComponent)
+                if fm.fileExists(atPath: destination.path) {
+                    _ = try fm.replaceItemAt(destination, withItemAt: file)
+                } else {
+                    try fm.moveItem(at: file, to: destination)
+                }
+            }
+        }
     }
 
     /// Re-writes avatar bytes into the local cache after an import, so restored
@@ -584,6 +1657,7 @@ actor BackupService {
         usage.avatars = Self.size(of: Self.supportDirectory("AuthorAvatars"))
         usage.pending = Self.size(of: Self.supportDirectory("Transfers"))
             + Self.size(of: Self.supportDirectory("BackgroundTransfers"))
+        usage.restored = Self.size(of: Self.restoredArchivesRoot)
         return usage
     }
 
@@ -853,7 +1927,413 @@ final class ZipWriter {
     }
 }
 
+/// Streaming pure-Swift ZIP reader supporting Stored (0) and Deflate (8)
+/// entries with Central Directory parsing, CRC32 checks, symlink rejection,
+/// zip-slip protection, and bounded memory/size budgets.
+final class ZipReader {
+    static let maxEntryCount = 20_000
+    static let maxMetadataBytes: UInt64 = 64 * 1024 * 1024
+    static let maxTotalArchiveBytes: UInt64 = 16 * 1024 * 1024 * 1024
+
+    struct Entry: Sendable {
+        let name: String
+        let method: UInt16
+        let crc: UInt32
+        let compressedSize: UInt64
+        let uncompressedSize: UInt64
+        let localHeaderOffset: UInt64
+        let modifiedAt: Date?
+    }
+
+    private let url: URL
+    private let fileSize: UInt64
+    let entries: [Entry]
+
+    init(url: URL) throws {
+        self.url = url
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        guard size >= 22 else { throw CocoaError(.fileReadCorruptFile) }
+        self.fileSize = size
+
+        let tailSize = min(size, 65_557)
+        try handle.seek(toOffset: size - tailSize)
+        guard let tail = try handle.read(upToCount: Int(tailSize)), tail.count >= 22 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        // Find End-of-Central-Directory (0x06054B50) scanning backward.
+        var eocdIndex: Int?
+        var pos = tail.count - 22
+        while pos >= 0 {
+            if tail[pos] == 0x50 && tail[pos + 1] == 0x4B && tail[pos + 2] == 0x05 && tail[pos + 3] == 0x06 {
+                let commentLen = Int(tail.readUInt16LE(at: pos + 20))
+                if pos + 22 + commentLen == tail.count {
+                    eocdIndex = pos
+                    break
+                }
+            }
+            pos -= 1
+        }
+        guard let eocdOffsetInTail = eocdIndex else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+
+        let diskNumber = tail.readUInt16LE(at: eocdOffsetInTail + 4)
+        let cdDisk = tail.readUInt16LE(at: eocdOffsetInTail + 6)
+        let entriesOnDisk = tail.readUInt16LE(at: eocdOffsetInTail + 8)
+        var totalEntries = UInt64(tail.readUInt16LE(at: eocdOffsetInTail + 10))
+        var cdSize = UInt64(tail.readUInt32LE(at: eocdOffsetInTail + 12))
+        var cdOffset = UInt64(tail.readUInt32LE(at: eocdOffsetInTail + 16))
+
+        let needsZip64 = diskNumber == 0xFFFF || cdDisk == 0xFFFF || entriesOnDisk == 0xFFFF
+            || totalEntries == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF
+        if needsZip64 {
+            let eocdAbsolute = (size - tailSize) + UInt64(eocdOffsetInTail)
+            guard eocdAbsolute >= 20 else { throw CocoaError(.fileReadCorruptFile) }
+            try handle.seek(toOffset: eocdAbsolute - 20)
+            guard let locator = try handle.read(upToCount: 20),
+                  locator.count == 20,
+                  locator.readUInt32LE(at: 0) == 0x0706_4B50 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let z64Offset = locator.readUInt64LE(at: 8)
+            guard size >= 56, z64Offset <= size - 56 else { throw CocoaError(.fileReadCorruptFile) }
+            try handle.seek(toOffset: z64Offset)
+            guard let z64 = try handle.read(upToCount: 56),
+                  z64.count == 56,
+                  z64.readUInt32LE(at: 0) == 0x0606_4B50,
+                  z64.readUInt32LE(at: 16) == 0,
+                  z64.readUInt32LE(at: 20) == 0 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            totalEntries = z64.readUInt64LE(at: 32)
+            cdSize = z64.readUInt64LE(at: 40)
+            cdOffset = z64.readUInt64LE(at: 48)
+        } else {
+            guard diskNumber == 0 && cdDisk == 0 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+
+        guard totalEntries <= UInt64(Self.maxEntryCount),
+              cdSize <= Self.maxMetadataBytes,
+              cdOffset <= size,
+              cdSize <= size - cdOffset else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+
+        try handle.seek(toOffset: cdOffset)
+        guard let cd = try handle.read(upToCount: Int(cdSize)), cd.count == Int(cdSize) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+
+        var parsed: [Entry] = []
+        parsed.reserveCapacity(Int(totalEntries))
+        var cursor = 0
+        for _ in 0..<Int(totalEntries) {
+            guard cursor + 46 <= cd.count,
+                  cd.readUInt32LE(at: cursor) == 0x0201_4B50 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let versionMadeBy = cd.readUInt16LE(at: cursor + 4)
+            let flags = cd.readUInt16LE(at: cursor + 8)
+            let method = cd.readUInt16LE(at: cursor + 10)
+            let dosTime = cd.readUInt16LE(at: cursor + 12)
+            let dosDate = cd.readUInt16LE(at: cursor + 14)
+            let crc = cd.readUInt32LE(at: cursor + 16)
+            var compressedSize = UInt64(cd.readUInt32LE(at: cursor + 20))
+            var uncompressedSize = UInt64(cd.readUInt32LE(at: cursor + 24))
+            let nameLen = Int(cd.readUInt16LE(at: cursor + 28))
+            let extraLen = Int(cd.readUInt16LE(at: cursor + 30))
+            let commentLen = Int(cd.readUInt16LE(at: cursor + 32))
+            let externalAttrs = cd.readUInt32LE(at: cursor + 38)
+            var localHeaderOffset = UInt64(cd.readUInt32LE(at: cursor + 42))
+
+            let nameStart = cursor + 46
+            let extraStart = nameStart + nameLen
+            let nextCursor = extraStart + extraLen + commentLen
+            guard nextCursor <= cd.count else { throw CocoaError(.fileReadCorruptFile) }
+
+            // Reject encrypted entries.
+            guard (flags & 0x0001) == 0 else { throw CocoaError(.fileReadCorruptFile) }
+
+            let nameSlice = cd[nameStart..<extraStart]
+            // Parse ZIP64 (0x0001) and Info-ZIP Unicode Path (0x7075) extra fields.
+            var unicodePathName: String?
+            do {
+                var ePos = extraStart
+                let eEnd = extraStart + extraLen
+                while ePos + 4 <= eEnd {
+                    let headerID = cd.readUInt16LE(at: ePos)
+                    let dataSize = Int(cd.readUInt16LE(at: ePos + 2))
+                    let bodyStart = ePos + 4
+                    guard bodyStart + dataSize <= eEnd else { break }
+                    if headerID == 0x0001,
+                       (uncompressedSize == 0xFFFF_FFFF || compressedSize == 0xFFFF_FFFF || localHeaderOffset == 0xFFFF_FFFF) {
+                        var fPos = bodyStart
+                        if uncompressedSize == 0xFFFF_FFFF, fPos + 8 <= bodyStart + dataSize {
+                            uncompressedSize = cd.readUInt64LE(at: fPos); fPos += 8
+                        }
+                        if compressedSize == 0xFFFF_FFFF, fPos + 8 <= bodyStart + dataSize {
+                            compressedSize = cd.readUInt64LE(at: fPos); fPos += 8
+                        }
+                        if localHeaderOffset == 0xFFFF_FFFF, fPos + 8 <= bodyStart + dataSize {
+                            localHeaderOffset = cd.readUInt64LE(at: fPos)
+                        }
+                    } else if headerID == 0x7075, dataSize >= 5, cd[bodyStart] == 1 {
+                        let expectedNameCRC = cd.readUInt32LE(at: bodyStart + 1)
+                        if CRC32.checksum(Data(nameSlice)) == expectedNameCRC {
+                            unicodePathName = String(data: cd[(bodyStart + 5)..<(bodyStart + dataSize)], encoding: .utf8)
+                        }
+                    }
+                    ePos = bodyStart + dataSize
+                }
+            }
+
+            let nameData = Data(nameSlice)
+            let rawName = unicodePathName
+                ?? String(data: nameData, encoding: .utf8)
+                ?? Self.decodeGB18030(nameData)
+                ?? String(data: nameData, encoding: .isoLatin1)
+            guard let name = rawName else { throw CocoaError(.fileReadCorruptFile) }
+
+            // Skip directory entries (POSIX `/` or Windows `\`) and `.` placeholder.
+            if name.hasSuffix("/") || name.hasSuffix("\\") || name == "." {
+                cursor = nextCursor
+                continue
+            }
+
+            // Reject Unix (3) and macOS/Darwin (19) symlinks (S_IFLNK = 0o120000) and zip-slip paths.
+            let hostOS = versionMadeBy >> 8
+            if hostOS == 3 || hostOS == 19 {
+                let mode = (externalAttrs >> 16) & 0xF000
+                if mode == 0xA000 { throw CocoaError(.fileReadCorruptFile) }
+            }
+            guard BackupService.sanitizeRelativeArchivePath(name) != nil else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            guard method == 0 || method == 8 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if method == 0 && compressedSize != uncompressedSize {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            guard size >= 30, localHeaderOffset <= size - 30 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+
+            parsed.append(Entry(
+                name: name,
+                method: method,
+                crc: crc,
+                compressedSize: compressedSize,
+                uncompressedSize: uncompressedSize,
+                localHeaderOffset: localHeaderOffset,
+                modifiedAt: Self.date(fromDOSTime: dosTime, date: dosDate)
+            ))
+            cursor = nextCursor
+        }
+        self.entries = parsed
+    }
+
+    func readData(entry: Entry, maxBytes: UInt64) throws -> Data {
+        guard entry.uncompressedSize <= maxBytes else {
+            throw BackupError.zipTooLarge(entry.name)
+        }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("zip-read-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        var budget = maxBytes
+        try extract(entry: entry, to: temp, remainingBudget: &budget)
+        return try Data(contentsOf: temp)
+    }
+
+    func extract(entry: Entry, to destination: URL, remainingBudget: inout UInt64) throws {
+        guard entry.uncompressedSize <= remainingBudget else {
+            throw BackupError.zipTooLarge(entry.name)
+        }
+        let reader = try FileHandle(forReadingFrom: url)
+        defer { try? reader.close() }
+        try reader.seek(toOffset: entry.localHeaderOffset)
+        guard let localHeader = try reader.read(upToCount: 30),
+              localHeader.count == 30,
+              localHeader.readUInt32LE(at: 0) == 0x0403_4B50 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let localNameLen = UInt64(localHeader.readUInt16LE(at: 26))
+        let localExtraLen = UInt64(localHeader.readUInt16LE(at: 28))
+        let headerTotal = 30 + localNameLen + localExtraLen
+        guard entry.localHeaderOffset <= fileSize,
+              headerTotal <= fileSize - entry.localHeaderOffset else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let dataOffset = entry.localHeaderOffset + headerTotal
+        guard entry.compressedSize <= fileSize - dataOffset else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try reader.seek(toOffset: dataOffset)
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+        guard fm.createFile(atPath: destination.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var succeeded = false
+        defer { if !succeeded { try? fm.removeItem(at: destination) } }
+
+        let writer = try FileHandle(forWritingTo: destination)
+        defer { try? writer.close() }
+
+        var crcState: UInt32 = 0xFFFF_FFFF
+        var totalWritten: UInt64 = 0
+
+        if entry.method == 0 {
+            var remaining = entry.compressedSize
+            let chunkSize = 1024 * 1024
+            while remaining > 0 {
+                let toRead = Int(min(UInt64(chunkSize), remaining))
+                let chunk: Data? = try autoreleasepool { try reader.read(upToCount: toRead) }
+                guard let chunk, !chunk.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+                crcState = CRC32.update(crcState, with: chunk)
+                try writer.write(contentsOf: chunk)
+                remaining -= UInt64(chunk.count)
+                totalWritten += UInt64(chunk.count)
+            }
+        } else {
+            // Method 8: raw Deflate via Apple Compression framework (COMPRESSION_ZLIB uses raw RFC-1951 deflate).
+            var stream = compression_stream(
+                dst_ptr: UnsafeMutablePointer<UInt8>.allocate(capacity: 1),
+                dst_size: 0,
+                src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
+                src_size: 0,
+                state: nil
+            )
+            let dummyDst = stream.dst_ptr
+            defer { dummyDst.deallocate() }
+            let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+            guard initStatus == COMPRESSION_STATUS_OK else { throw CocoaError(.fileReadCorruptFile) }
+            defer { compression_stream_destroy(&stream) }
+
+            let outCapacity = 64 * 1024
+            let outBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: outCapacity)
+            defer { outBuffer.deallocate() }
+
+            var remainingCompressed = entry.compressedSize
+            let inChunkSize = 64 * 1024
+            var finished = false
+
+            while !finished {
+                try autoreleasepool {
+                    var inputData = Data()
+                    if remainingCompressed > 0 {
+                        let toRead = Int(min(UInt64(inChunkSize), remainingCompressed))
+                        guard let chunk = try reader.read(upToCount: toRead), !chunk.isEmpty else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        inputData = chunk
+                        remainingCompressed -= UInt64(chunk.count)
+                    }
+                    let flags: Int32 = remainingCompressed == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                    try inputData.withUnsafeBytes { rawBuf in
+                        let base = rawBuf.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer(outBuffer)
+                        stream.src_ptr = base
+                        stream.src_size = rawBuf.count
+                        while true {
+                            let srcBefore = stream.src_size
+                            stream.dst_ptr = outBuffer
+                            stream.dst_size = outCapacity
+                            let status = compression_stream_process(&stream, flags)
+                            let produced = outCapacity - stream.dst_size
+                            if produced > 0 {
+                                totalWritten += UInt64(produced)
+                                guard totalWritten <= entry.uncompressedSize, totalWritten <= remainingBudget else {
+                                    throw BackupError.zipTooLarge(entry.name)
+                                }
+                                let chunk = Data(bytes: outBuffer, count: produced)
+                                crcState = CRC32.update(crcState, with: chunk)
+                                try writer.write(contentsOf: chunk)
+                            }
+                            if status == COMPRESSION_STATUS_END {
+                                finished = true
+                                break
+                            } else if status == COMPRESSION_STATUS_OK {
+                                if stream.dst_size == 0 {
+                                    // Output buffer filled; keep draining before reading more input.
+                                    continue
+                                }
+                                if stream.src_size == 0 {
+                                    if flags != 0 { throw CocoaError(.fileReadCorruptFile) }
+                                    break
+                                }
+                                if stream.src_size == srcBefore && produced == 0 {
+                                    throw CocoaError(.fileReadCorruptFile)
+                                }
+                            } else {
+                                throw CocoaError(.fileReadCorruptFile)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard totalWritten == entry.uncompressedSize else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let computedCRC = crcState ^ 0xFFFF_FFFF
+        if !(entry.uncompressedSize == 0 && entry.crc == 0) {
+            guard computedCRC == entry.crc else { throw CocoaError(.fileReadCorruptFile) }
+        }
+        remainingBudget -= totalWritten
+        succeeded = true
+    }
+
+    private static func decodeGB18030(_ data: Data) -> String? {
+        let cfEncoding = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
+        return String(data: data, encoding: String.Encoding(rawValue: nsEncoding))
+    }
+
+    private static func date(fromDOSTime time: UInt16, date: UInt16) -> Date? {
+        guard date != 0 else { return nil }
+        let year = Int((date >> 9) & 0x7F) + 1980
+        let month = Int((date >> 5) & 0x0F)
+        let day = Int(date & 0x1F)
+        let hour = Int((time >> 11) & 0x1F)
+        let minute = Int((time >> 5) & 0x3F)
+        let second = Int(time & 0x1F) * 2
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.year = year
+        components.month = max(1, min(12, month))
+        components.day = max(1, min(31, day))
+        components.hour = min(23, hour)
+        components.minute = min(59, minute)
+        components.second = min(59, second)
+        return components.date
+    }
+}
+
 private extension Data {
+    func readUInt16LE(at offset: Int) -> UInt16 {
+        let i = startIndex + offset
+        return UInt16(self[i]) | (UInt16(self[i + 1]) << 8)
+    }
+
+    func readUInt32LE(at offset: Int) -> UInt32 {
+        let i = startIndex + offset
+        return UInt32(self[i])
+            | (UInt32(self[i + 1]) << 8)
+            | (UInt32(self[i + 2]) << 16)
+            | (UInt32(self[i + 3]) << 24)
+    }
+
+    func readUInt64LE(at offset: Int) -> UInt64 {
+        let lo = UInt64(readUInt32LE(at: offset))
+        let hi = UInt64(readUInt32LE(at: offset + 4))
+        return lo | (hi << 32)
+    }
+
     mutating func appendLE(_ value: UInt16) {
         append(UInt8(value & 0xFF))
         append(UInt8((value >> 8) & 0xFF))

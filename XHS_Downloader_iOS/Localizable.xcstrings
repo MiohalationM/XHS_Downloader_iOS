@@ -8038,6 +8038,29 @@
         }
       }
     },
+    "settings.storage.backup_footer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import supports JSON backups and ZIP archives (including previously exported media ZIPs). Restored media is saved inside the app and remains available even if the original post was deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入备份同时支持 JSON 和 ZIP 压缩包（含旧版导出的原件 ZIP）。恢复的原件会保存在应用内，原帖被删除也能正常查看。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入備份同時支援 JSON 與 ZIP 壓縮檔（含舊版匯出的原件 ZIP）。還原的原件會儲存在應用內，原貼文被刪除也能正常查看。"
+          }
+        }
+      }
+    },
     "settings.storage.clear_pending": {
       "extractionState": "manual",
       "localizations": {
@@ -8172,23 +8195,24 @@
       }
     },
     "settings.storage.export_zip": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Export originals (ZIP)"
+            "value": "Export full backup (ZIP)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导出原件 ZIP"
+            "value": "导出完整备份 ZIP（含原件）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "匯出原件 ZIP"
+            "value": "匯出完整備份 ZIP（含原件）"
           }
         }
       }
@@ -8366,6 +8390,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 篇待補全"
+          }
+        }
+      }
+    },
+    "settings.storage.restored": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restored media"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复原件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已還原原件"
           }
         }
       }

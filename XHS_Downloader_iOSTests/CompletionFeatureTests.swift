@@ -1,4 +1,5 @@
 import Foundation
+import Compression
 import Testing
 import UIKit
 import Network
@@ -1566,4 +1567,486 @@ struct PacingTests {
         // is not exposed, so this asserts the interval is honoured in aggregate.
         #expect(harness.settings.policy.requestInterval == 0)
     }
+}
+
+struct ZipBackupImportTests {
+    private static func makePNG(width: Int = 24, height: Int = 36, color: UIColor = .systemCoralForTest) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+        return renderer.pngData { ctx in
+            color.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        }
+    }
+
+    @Test @MainActor func legacyMediaZipRestoresDeletedAuthorNotesPhotosLivePhotosAndTextIdempotently() async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("zip-legacy-\(UUID().uuidString)", isDirectory: true)
+        let sourceDir = sandbox.appendingPathComponent("src", isDirectory: true)
+        let restoredRoot = sandbox.appendingPathComponent("RestoredArchives", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let photoBytes = Self.makePNG(width: 40, height: 60)
+        let liveStillBytes = Self.makePNG(width: 30, height: 50, color: .systemTeal)
+        let liveMotionBytes = Data("ftypisom-mock-motion-video-stream".utf8)
+
+        let photoURL = sourceDir.appendingPathComponent("cover_01.png")
+        let liveStillURL = sourceDir.appendingPathComponent("live_01.png")
+        let liveMotionURL = sourceDir.appendingPathComponent("live_01.mov")
+        try photoBytes.write(to: photoURL)
+        try liveStillBytes.write(to: liveStillURL)
+        try liveMotionBytes.write(to: liveMotionURL)
+
+        let noteID1 = "673f8c2a000000001e034b21"
+        let userID1 = "5f8a1234000000000100abcd"
+        var photoAsset = MediaAssetRecord(localIdentifier: "file:" + photoURL.path, fileName: "cover_01.png", isVideo: false)
+        photoAsset.sourceMediaID = "src_img_1"
+        photoAsset.filesPaths = [photoURL.path]
+
+        var liveAsset = MediaAssetRecord(localIdentifier: "file:\(liveStillURL.path)\n\(liveMotionURL.path)", fileName: "live_01.png", isVideo: false)
+        liveAsset.sourceMediaID = "src_live_1"
+        liveAsset.isLive = true
+        liveAsset.filesPaths = [liveStillURL.path, liveMotionURL.path]
+
+        // Author starts with '@' to exercise CSV formula escaping in manifest.csv.
+        let mediaNote = StoredNote(
+            id: "note:\(noteID1)",
+            noteID: noteID1,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID1)",
+            title: "原作者已删的宝藏笔记",
+            body: "正文内容第一行\n#摄影",
+            metadata: NoteMetadata(userName: "@摄影师小明", userId: userID1),
+            mediaAssets: [photoAsset, liveAsset]
+        )
+        let noteID2 = "673f8c2a000000001e034b22"
+        let textOnlyNote = StoredNote(
+            id: "note:\(noteID2)",
+            noteID: noteID2,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID2)",
+            title: "纯文案收藏",
+            body: "只剩文案也要恢复",
+            metadata: NoteMetadata(userName: "纯文案作者"),
+            mediaAssets: [],
+            informationOnly: true
+        )
+
+        // Export legacy ZIP (library == nil -> no backup.json, only manifest.csv + originals + caption.txt).
+        let exported = try await BackupService.shared.exportArchive([mediaNote, textOnlyNote])
+        defer { try? FileManager.default.removeItem(at: exported.url.deletingLastPathComponent()) }
+        #expect(exported.failures.isEmpty)
+
+        // Delete original source files to simulate migrating to a brand-new app container.
+        try FileManager.default.removeItem(at: sourceDir)
+
+        let document = try await BackupService.shared.importBackup(from: exported.url, restoredRoot: restoredRoot)
+        #expect(document.notes.count == 2)
+
+        let harness = try await FlowHarness()
+        defer { harness.cleanUp() }
+        let firstSummary = try await harness.coordinator.applyBackup(document)
+        #expect(firstSummary.notesAdded == 2)
+
+        let restoredMediaNote = try #require(harness.coordinator.notes.first(where: { $0.noteID == noteID1 }))
+        #expect(restoredMediaNote.title == "原作者已删的宝藏笔记")
+        #expect(restoredMediaNote.body == "正文内容第一行\n#摄影")
+        #expect(restoredMediaNote.metadata.userName == "@摄影师小明")
+        #expect(restoredMediaNote.metadata.userId == userID1)
+        #expect(restoredMediaNote.metadata.profileURL?.absoluteString == "https://www.xiaohongshu.com/user/profile/\(userID1)")
+        #expect(restoredMediaNote.mediaAssets.count == 2)
+
+        let restoredPhoto = try #require(restoredMediaNote.mediaAssets.first(where: { $0.sourceMediaID == "src_img_1" }))
+        #expect(restoredPhoto.isVideo == false)
+        #expect(restoredPhoto.pixelWidth == 40)
+        #expect(restoredPhoto.pixelHeight == 60)
+        #expect(restoredPhoto.filesPaths?.count == 1)
+        let restoredPhotoPath = try #require(restoredPhoto.filesPaths?.first)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: restoredPhotoPath)) == photoBytes)
+
+        // Verify ArchiveMediaLoader renders the restored local file.
+        let decodedImage = try await ArchiveMediaLoader.shared.image(identifier: restoredPhoto.localIdentifier, thumbnail: true)
+        #expect(decodedImage.size.width > 0 && decodedImage.size.height > 0)
+
+        let restoredLive = try #require(restoredMediaNote.mediaAssets.first(where: { $0.sourceMediaID == "src_live_1" }))
+        #expect(restoredLive.isLive == true)
+        #expect(restoredLive.isVideo == false)
+        #expect(restoredLive.filesPaths?.count == 2)
+        #expect(restoredLive.filesPaths![0].hasSuffix(".png"))
+        #expect(restoredLive.filesPaths![1].hasSuffix(".mov"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: restoredLive.filesPaths![0])) == liveStillBytes)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: restoredLive.filesPaths![1])) == liveMotionBytes)
+
+        let restoredText = try #require(harness.coordinator.notes.first(where: { $0.noteID == noteID2 }))
+        #expect(restoredText.title == "纯文案收藏")
+        #expect(restoredText.body == "只剩文案也要恢复")
+        #expect(restoredText.mediaAssets.isEmpty)
+
+        // Re-importing the exact same ZIP must merge cleanly without duplicating notes/assets
+        // and MUST preserve Live Photo still-before-motion path order!
+        let docAgain = try await BackupService.shared.importBackup(from: exported.url, restoredRoot: restoredRoot)
+        let secondSummary = try await harness.coordinator.applyBackup(docAgain)
+        #expect(secondSummary.notesAdded == 0)
+        #expect(secondSummary.notesMerged == 2)
+        let afterReimport = try #require(harness.coordinator.notes.first(where: { $0.noteID == noteID1 }))
+        #expect(afterReimport.mediaAssets.count == 2)
+        let reimportedLive = try #require(afterReimport.mediaAssets.first(where: { $0.sourceMediaID == "src_live_1" }))
+        #expect(reimportedLive.filesPaths?.count == 2)
+        #expect(reimportedLive.filesPaths![0].hasSuffix(".png"))
+        #expect(reimportedLive.filesPaths![1].hasSuffix(".mov"))
+    }
+
+    @Test @MainActor func fullBackupZipRoundTripsCollectionsLikesRemarksSettingsAndOriginalsAndMergesWithJson() async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("zip-full-\(UUID().uuidString)", isDirectory: true)
+        let sourceDir = sandbox.appendingPathComponent("src", isDirectory: true)
+        let restoredRoot = sandbox.appendingPathComponent("RestoredArchives", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let imgBytes = Self.makePNG(width: 48, height: 64)
+        let imgURL = sourceDir.appendingPathComponent("shot_01.png")
+        try imgBytes.write(to: imgURL)
+
+        let noteID = "673f8c2a000000001e034b33"
+        var asset = MediaAssetRecord(localIdentifier: "PH-FOREIGN-ID-123", fileName: "shot_01.png", isVideo: false)
+        asset.sourceMediaID = "full_img_1"
+        asset.filesPaths = [imgURL.path]
+
+        let note = StoredNote(
+            id: "note:\(noteID)",
+            noteID: noteID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)?xsec_token=SECRET",
+            title: "完整 ZIP 备份测试",
+            body: "合集与原件一起迁",
+            metadata: NoteMetadata(userName: "测试作者", userId: "5f8a1234000000000100eeee"),
+            mediaAssets: [asset]
+        )
+
+        var payload = BackupService.BackupLibraryPayload()
+        payload.notes = [note]
+        payload.collections = [NoteCollection(id: UUID(), name: "灵感合集", noteIDs: [note.id])]
+        payload.likedNotes = [note.id]
+        payload.authorRemarks = ["5f8a1234000000000100eeee": "宝藏博主"]
+        var backupSettings = BackupSettings()
+        backupSettings.namingEnabled = true
+        payload.settings = backupSettings
+
+        let exported = try await BackupService.shared.exportArchive([note], tasks: [], library: payload)
+        defer { try? FileManager.default.removeItem(at: exported.url.deletingLastPathComponent()) }
+        #expect(exported.failures.isEmpty)
+
+        // Also export a JSON-only backup + legacy ZIP so we verify JSON-first + legacy-ZIP-second merge.
+        let jsonURL = try await BackupService.shared.exportJSON(tasks: [], library: payload)
+        defer { try? FileManager.default.removeItem(at: jsonURL.deletingLastPathComponent()) }
+        let legacyExport = try await BackupService.shared.exportArchive([note])
+        defer { try? FileManager.default.removeItem(at: legacyExport.url.deletingLastPathComponent()) }
+        try FileManager.default.removeItem(at: sourceDir)
+
+        // 1. Fresh restore directly from Full ZIP: stale foreign PHAsset ID is replaced by local `file:` ID.
+        let harness1 = try await FlowHarness()
+        defer { harness1.cleanUp() }
+        let fullDoc = try await BackupService.shared.importBackup(from: exported.url, restoredRoot: restoredRoot)
+        _ = try await harness1.coordinator.applyBackup(fullDoc)
+
+        let restoredNote = try #require(harness1.coordinator.notes.first(where: { $0.noteID == noteID }))
+        #expect(!restoredNote.canonicalURL.contains("SECRET"))
+        #expect(harness1.coordinator.collections.contains(where: { $0.name == "灵感合集" && $0.noteIDs.contains(restoredNote.id) }))
+        #expect(harness1.coordinator.likedNotes.contains(restoredNote.id))
+        #expect(harness1.coordinator.authorRemarks["5f8a1234000000000100eeee"] == "宝藏博主")
+        #expect(harness1.settings.policy.namingEnabled == true)
+        let restoredAsset = try #require(restoredNote.mediaAssets.first)
+        #expect(restoredAsset.localIdentifier.hasPrefix("file:"))
+        #expect(restoredAsset.filesPaths?.count == 1)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: restoredAsset.filesPaths![0])) == imgBytes)
+        let fallbackMedia = try #require(LibraryMedia(record: restoredAsset, lookup: [:]))
+        #expect(fallbackMedia.id.hasPrefix("file:"))
+
+        // 2. JSON-first then Legacy-ZIP-second merge must attach filesPaths without duplicating
+        //    AND preserve full rich title/author from JSON!
+        let harness2 = try await FlowHarness()
+        defer { harness2.cleanUp() }
+        let jsonDoc = try await BackupService.shared.importBackup(from: jsonURL, restoredRoot: restoredRoot)
+        #expect(jsonDoc.verifiedRestoredPaths.isEmpty)
+        _ = try await harness2.coordinator.applyBackup(jsonDoc)
+        #expect(harness2.coordinator.notes.first?.mediaAssets.first?.filesPaths == nil)
+        let legacyDoc = try await BackupService.shared.importBackup(from: legacyExport.url, restoredRoot: restoredRoot)
+        #expect(legacyDoc.isLegacyArchiveMetadata == true)
+        _ = try await harness2.coordinator.applyBackup(legacyDoc)
+        let mergedNote = try #require(harness2.coordinator.notes.first(where: { $0.noteID == noteID }))
+        #expect(mergedNote.title == "完整 ZIP 备份测试")
+        #expect(mergedNote.metadata.userName == "测试作者")
+        #expect(mergedNote.mediaAssets.count == 1)
+        #expect(mergedNote.mediaAssets.first?.filesPaths?.count == 1)
+    }
+
+    @Test @MainActor func redTeamRegressionsCarouselSameFilenameLongVideoExtHashAuthorAndSecurity() async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("zip-rt-\(UUID().uuidString)", isDirectory: true)
+        let sourceDir = sandbox.appendingPathComponent("src", isDirectory: true)
+        let restoredRoot = sandbox.appendingPathComponent("RestoredArchives", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        // P0-1: Two distinct carousel photos sharing identical fileName (`photo.png`) must NOT collapse!
+        let imgA = Self.makePNG(width: 20, height: 30, color: .systemRed)
+        let imgB = Self.makePNG(width: 25, height: 35, color: .systemGreen)
+        let urlA = sourceDir.appendingPathComponent("a.png")
+        let urlB = sourceDir.appendingPathComponent("b.png")
+        try imgA.write(to: urlA)
+        try imgB.write(to: urlB)
+
+        // P0-2: >90-character video filename must retain its `.mp4` extension after extraction!
+        let longVideoName = String(repeating: "超长视频标题命名测试", count: 10) + "_20261208.mp4"
+        let videoBytes = Data("ftypisom-long-name-video".utf8)
+        let videoURL = sourceDir.appendingPathComponent("v.mp4")
+        try videoBytes.write(to: videoURL)
+
+        let noteID = "673f8c2a000000001e034b55"
+        var slide1 = MediaAssetRecord(localIdentifier: "file:" + urlA.path, fileName: "photo.png", isVideo: false)
+        slide1.sourceMediaID = "slide_1"
+        slide1.filesPaths = [urlA.path]
+        var slide2 = MediaAssetRecord(localIdentifier: "file:" + urlB.path, fileName: "photo.png", isVideo: false)
+        slide2.sourceMediaID = "slide_2"
+        slide2.filesPaths = [urlB.path]
+        var longVideo = MediaAssetRecord(localIdentifier: "file:" + videoURL.path, fileName: longVideoName, isVideo: true)
+        longVideo.sourceMediaID = "vid_long"
+        longVideo.filesPaths = [videoURL.path]
+
+        // P1-2: `#`-prefixed XHS author name must NOT be treated as a CSV comment!
+        let note = StoredNote(
+            id: "note:\(noteID)",
+            noteID: noteID,
+            canonicalURL: "https://www.xiaohongshu.com/explore/\(noteID)",
+            title: "多图同名与长视频测试",
+            body: "正文",
+            metadata: NoteMetadata(userName: "#穿搭博主", userId: "5f8a12340000000001009999"),
+            mediaAssets: [slide1, slide2, longVideo]
+        )
+
+        var payload = BackupService.BackupLibraryPayload()
+        payload.notes = [note]
+        let fullExport = try await BackupService.shared.exportArchive([note], tasks: [], library: payload)
+        defer { try? FileManager.default.removeItem(at: fullExport.url.deletingLastPathComponent()) }
+        let legacyExport = try await BackupService.shared.exportArchive([note])
+        defer { try? FileManager.default.removeItem(at: legacyExport.url.deletingLastPathComponent()) }
+        try FileManager.default.removeItem(at: sourceDir)
+
+        // Verify Full ZIP keeps all 3 assets (2 distinct same-name slides + .mp4 video extension intact).
+        let harness = try await FlowHarness()
+        defer { harness.cleanUp() }
+        let fullDoc = try await BackupService.shared.importBackup(from: fullExport.url, restoredRoot: restoredRoot)
+        _ = try await harness.coordinator.applyBackup(fullDoc)
+        let restored = try #require(harness.coordinator.notes.first(where: { $0.noteID == noteID }))
+        #expect(restored.mediaAssets.count == 3)
+        let rSlide1 = try #require(restored.mediaAssets.first(where: { $0.sourceMediaID == "slide_1" }))
+        let rSlide2 = try #require(restored.mediaAssets.first(where: { $0.sourceMediaID == "slide_2" }))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: rSlide1.filesPaths![0])) == imgA)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: rSlide2.filesPaths![0])) == imgB)
+        let rVideo = try #require(restored.mediaAssets.first(where: { $0.sourceMediaID == "vid_long" }))
+        let rVideoPath = try #require(rVideo.filesPaths?.first)
+        #expect(rVideoPath.lowercased().hasSuffix(".mp4"), "long video filename must retain .mp4 extension")
+        #expect(MediaFileValidator.isVideoFile(URL(fileURLWithPath: rVideoPath)))
+
+        // Verify Legacy ZIP with `#`-prefixed author restores all 3 assets too!
+        let legacyRoot = sandbox.appendingPathComponent("RestoredLegacy", isDirectory: true)
+        let legacyDoc = try await BackupService.shared.importBackup(from: legacyExport.url, restoredRoot: legacyRoot)
+        let legacyNote = try #require(legacyDoc.notes.first(where: { $0.noteID == noteID }))
+        #expect(legacyNote.metadata.userName == "#穿搭博主")
+        #expect(legacyNote.mediaAssets.count == 3)
+
+        // P2-1: An untrusted JSON claiming an EXISTING path inside RestoredArchives must STILL be stripped!
+        var guessedAsset = MediaAssetRecord(localIdentifier: "file:" + rSlide1.filesPaths![0], fileName: "photo.png", isVideo: false)
+        guessedAsset.filesPaths = rSlide1.filesPaths
+        let guessedNote = StoredNote(id: "note:guess", noteID: "guess", canonicalURL: "", title: "t", body: "b",
+                                     metadata: NoteMetadata(), mediaAssets: [guessedAsset])
+        let stripped = BackupEntry.sanitizedNoteForImport(guessedNote, verifiedRestoredPaths: [])
+        #expect(stripped.mediaAssets.first?.filesPaths == nil)
+        #expect(stripped.mediaAssets.first?.localIdentifier == "file:")
+
+        // P1-5: `./C:/evil.txt` drive traversal and Darwin (hostOS=19) symlink must be rejected.
+        #expect(BackupService.sanitizeRelativeArchivePath("./C:/evil.txt") == nil)
+    }
+
+    @Test func deflateWrappedMacOSZipDecompressesAndSkipsResourceForks() async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("zip-deflate-\(UUID().uuidString)", isDirectory: true)
+        let restoredRoot = sandbox.appendingPathComponent("RestoredArchives", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let noteID = "673f8c2a000000001e034b44"
+        let imgBytes = Self.makePNG(width: 28, height: 28, color: .systemBlue)
+        let manifest = """
+        file,note_id,source_media_id,is_video,is_live,component,bytes
+        作者Z/压缩测试_\(noteID)/pic.png,\(noteID),m_deflate,false,false,photo,\(imgBytes.count)
+        """
+        let caption = "Deflate 压缩测试正文"
+        let zipURL = sandbox.appendingPathComponent("wrapped-deflate.zip")
+        try Self.writeCustomZip(to: zipURL, entries: [
+            (name: "xhs-wrapped/manifest.csv", data: Data(manifest.utf8), deflate: true, externalAttrs: 0),
+            (name: "xhs-wrapped/作者Z/压缩测试_\(noteID)/pic.png", data: imgBytes, deflate: true, externalAttrs: 0),
+            (name: "xhs-wrapped/作者Z/压缩测试_\(noteID)/caption.txt", data: Data(caption.utf8), deflate: true, externalAttrs: 0),
+            (name: "__MACOSX/xhs-wrapped/._manifest.csv", data: Data("junk".utf8), deflate: false, externalAttrs: 0)
+        ])
+
+        let doc = try await BackupService.shared.importBackup(from: zipURL, restoredRoot: restoredRoot)
+        #expect(doc.notes.count == 1)
+        let note = try #require(doc.notes.first)
+        #expect(note.noteID == noteID)
+        #expect(note.title == "压缩测试")
+        #expect(note.body == caption)
+        #expect(note.metadata.userName == "作者Z")
+        let restoredPath = try #require(note.mediaAssets.first?.filesPaths?.first)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: restoredPath)) == imgBytes)
+    }
+
+    @Test func zipReaderRejectsZipSlipSymlinksUntrustedPathsAndRebasesRotatedContainers() async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("zip-sec-\(UUID().uuidString)", isDirectory: true)
+        let restoredRoot = sandbox.appendingPathComponent("RestoredArchives", isDirectory: true)
+        try FileManager.default.createDirectory(at: restoredRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        // 1. Zip-slip traversal must fail.
+        let slipURL = sandbox.appendingPathComponent("slip.zip")
+        try Self.writeCustomZip(to: slipURL, entries: [
+            (name: "../../evil.txt", data: Data("pwn".utf8), deflate: false, externalAttrs: 0)
+        ])
+        await #expect(throws: Error.self) {
+            _ = try await BackupService.shared.importBackup(from: slipURL, restoredRoot: restoredRoot)
+        }
+
+        // 2. Unix symlink entry (S_IFLNK = 0o120777) must fail.
+        let symlinkURL = sandbox.appendingPathComponent("symlink.zip")
+        let unixSymlinkAttrs: UInt32 = (0o120777 << 16)
+        try Self.writeCustomZip(to: symlinkURL, entries: [
+            (name: "manifest.csv", data: Data("/etc/hosts".utf8), deflate: false, externalAttrs: unixSymlinkAttrs)
+        ])
+        await #expect(throws: Error.self) {
+            _ = try await BackupService.shared.importBackup(from: symlinkURL, restoredRoot: restoredRoot)
+        }
+
+        // 3. Untrusted JSON arbitrary local file paths must still be stripped by sanitizedNoteForImport.
+        var sneakyAsset = MediaAssetRecord(localIdentifier: "file:/etc/hosts", fileName: "hosts", isVideo: false)
+        sneakyAsset.filesPaths = ["/etc/hosts"]
+        let sneakyNote = StoredNote(id: "note:sneaky", noteID: "sneaky", canonicalURL: "https://www.xiaohongshu.com/explore/sneaky",
+                                    title: "t", body: "b", metadata: NoteMetadata(), mediaAssets: [sneakyAsset])
+        let sanitized = BackupEntry.sanitizedNoteForImport(sneakyNote, verifiedRestoredPaths: [])
+        #expect(sanitized.mediaAssets.first?.filesPaths == nil)
+        #expect(sanitized.mediaAssets.first?.localIdentifier == "file:")
+
+        // 4. Container UUID rotation rebasing works for RestoredArchives and blocks traversal.
+        let rotated = "/private/var/mobile/Containers/Data/Application/OLD-UUID-1234/Library/Application Support/XHSDownloader/RestoredArchives/abc/photo.heic"
+        let rebased = try #require(BackupService.rebasedRestoredArchiveURL(for: rotated, restoredRoot: restoredRoot))
+        #expect(rebased.path == ArchiveGrant.normalizedPath(restoredRoot.appendingPathComponent("abc/photo.heic").path))
+
+        let traversal = "/private/var/mobile/Containers/Data/Application/OLD-UUID-1234/Library/Application Support/XHSDownloader/RestoredArchives/../../Secrets.json"
+        #expect(BackupService.rebasedRestoredArchiveURL(for: traversal, restoredRoot: restoredRoot) == nil)
+    }
+
+    private static func writeCustomZip(
+        to url: URL,
+        entries: [(name: String, data: Data, deflate: Bool, externalAttrs: UInt32)]
+    ) throws {
+        var file = Data()
+        struct CDEntry {
+            let name: Data
+            let method: UInt16
+            let crc: UInt32
+            let compSize: UInt32
+            let uncompSize: UInt32
+            let offset: UInt32
+            let externalAttrs: UInt32
+        }
+        var cdEntries: [CDEntry] = []
+
+        func appendU16(_ d: inout Data, _ v: UInt16) {
+            d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendU32(_ d: inout Data, _ v: UInt32) {
+            d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+            d.append(UInt8((v >> 16) & 0xFF)); d.append(UInt8((v >> 24) & 0xFF))
+        }
+        func crc32(_ data: Data) -> UInt32 {
+            var crc: UInt32 = 0xFFFF_FFFF
+            for b in data {
+                crc ^= UInt32(b)
+                for _ in 0..<8 {
+                    crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
+                }
+            }
+            return crc ^ 0xFFFF_FFFF
+        }
+        func rawDeflate(_ data: Data) -> Data {
+            let cap = max(data.count + 64, 256)
+            let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
+            defer { dst.deallocate() }
+            let written = data.withUnsafeBytes { raw -> Int in
+                let src = raw.bindMemory(to: UInt8.self).baseAddress!
+                return compression_encode_buffer(dst, cap, src, data.count, nil, COMPRESSION_ZLIB)
+            }
+            return Data(bytes: dst, count: written)
+        }
+
+        for item in entries {
+            let nameData = Data(item.name.utf8)
+            let method: UInt16 = item.deflate ? 8 : 0
+            let payload = item.deflate ? rawDeflate(item.data) : item.data
+            let crc = crc32(item.data)
+            let offset = UInt32(file.count)
+
+            appendU32(&file, 0x0403_4B50)
+            appendU16(&file, 20)
+            appendU16(&file, 0x0800)
+            appendU16(&file, method)
+            appendU16(&file, 0)
+            appendU16(&file, 0x5B88) // valid DOS date
+            appendU32(&file, crc)
+            appendU32(&file, UInt32(payload.count))
+            appendU32(&file, UInt32(item.data.count))
+            appendU16(&file, UInt16(nameData.count))
+            appendU16(&file, 0)
+            file.append(nameData)
+            file.append(payload)
+
+            cdEntries.append(CDEntry(
+                name: nameData, method: method, crc: crc,
+                compSize: UInt32(payload.count), uncompSize: UInt32(item.data.count),
+                offset: offset, externalAttrs: item.externalAttrs
+            ))
+        }
+
+        let cdOffset = UInt32(file.count)
+        var cd = Data()
+        for e in cdEntries {
+            appendU32(&cd, 0x0201_4B50)
+            appendU16(&cd, (3 << 8) | 20) // Unix made-by
+            appendU16(&cd, 20)
+            appendU16(&cd, 0x0800)
+            appendU16(&cd, e.method)
+            appendU16(&cd, 0)
+            appendU16(&cd, 0x5B88)
+            appendU32(&cd, e.crc)
+            appendU32(&cd, e.compSize)
+            appendU32(&cd, e.uncompSize)
+            appendU16(&cd, UInt16(e.name.count))
+            appendU16(&cd, 0)
+            appendU16(&cd, 0)
+            appendU16(&cd, 0)
+            appendU16(&cd, 0)
+            appendU32(&cd, e.externalAttrs)
+            appendU32(&cd, e.offset)
+            cd.append(e.name)
+        }
+        file.append(cd)
+        appendU32(&file, 0x0605_4B50)
+        appendU16(&file, 0)
+        appendU16(&file, 0)
+        appendU16(&file, UInt16(cdEntries.count))
+        appendU16(&file, UInt16(cdEntries.count))
+        appendU32(&file, UInt32(cd.count))
+        appendU32(&file, cdOffset)
+        appendU16(&file, 0)
+        try file.write(to: url)
+    }
+}
+
+private extension UIColor {
+    static let systemCoralForTest = UIColor(red: 1.0, green: 0.35, blue: 0.37, alpha: 1.0)
 }

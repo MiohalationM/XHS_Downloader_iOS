@@ -1223,8 +1223,12 @@ private struct StorageSettingsView: View {
     @State private var activeExportCleanupURL: URL?
     @State private var showsBackupImporter = false
     @State private var backupSummary: BackupImportSummary?
-    @State private var isWorking = false
+    @State private var isExporting = false
+    @State private var isImporting = false
+    @State private var isVisible = false
     @State private var statusMessage: String?
+
+    private var isWorking: Bool { isExporting || isImporting }
 
     var body: some View {
         Form {
@@ -1239,11 +1243,19 @@ private struct StorageSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    UsageBar(segments: [(storage.previews, .coral), (storage.avatars, .orange), (storage.pending, .blue)])
-                    HStack(spacing: 14) {
+                    UsageBar(segments: [
+                        (storage.previews, .coral),
+                        (storage.avatars, .orange),
+                        (storage.pending, .blue),
+                        (storage.restored, .green)
+                    ])
+                    HStack(spacing: 12) {
                         legend(L10n.text("settings.storage.previews"), storage.previews, .coral)
                         legend(L10n.text("settings.storage.avatars"), storage.avatars, .orange)
                         legend(L10n.text("settings.storage.pending"), storage.pending, .blue)
+                        if storage.restored > 0 {
+                            legend(L10n.text("settings.storage.restored"), storage.restored, .green)
+                        }
                     }
                 }
                 .padding(.vertical, 6)
@@ -1353,7 +1365,7 @@ private struct StorageSettingsView: View {
                     HStack {
                         Label(L10n.text("settings.storage.export"), systemImage: "square.and.arrow.up.on.square")
                         Spacer()
-                        if isWorking { ProgressView() }
+                        if isExporting { ProgressView() }
                     }
                 }
                 .disabled((coordinator.tasks.isEmpty && coordinator.notes.isEmpty) || isWorking)
@@ -1361,7 +1373,11 @@ private struct StorageSettingsView: View {
                 Button {
                     showsBackupImporter = true
                 } label: {
-                    Label(L10n.text("settings.storage.import"), systemImage: "square.and.arrow.down.on.square")
+                    HStack {
+                        Label(L10n.text("settings.storage.import"), systemImage: "square.and.arrow.down.on.square")
+                        Spacer()
+                        if isImporting { ProgressView() }
+                    }
                 }
                 .disabled(isWorking)
 
@@ -1373,6 +1389,8 @@ private struct StorageSettingsView: View {
                 }
             } header: {
                 Text(L10n.text("settings.storage.backup"))
+            } footer: {
+                Text(L10n.text("settings.storage.backup_footer"))
             }
         }
         .settingsPage(L10n.text("settings.group.storage"))
@@ -1387,7 +1405,9 @@ private struct StorageSettingsView: View {
         .sheet(item: $exportFile, onDismiss: cleanupExportFile) { file in
             ShareSheet(items: [file.url])
         }
+        .onAppear { isVisible = true }
         .onDisappear {
+            isVisible = false
             if exportFile == nil {
                 cleanupExportFile()
                 if let pending = pendingExportFile {
@@ -1396,7 +1416,7 @@ private struct StorageSettingsView: View {
                 }
             }
         }
-        .fileImporter(isPresented: $showsBackupImporter, allowedContentTypes: [.json, backupType]) { result in
+        .fileImporter(isPresented: $showsBackupImporter, allowedContentTypes: [.json, .zip, backupType]) { result in
             handleImport(result)
         }
         .settingsAlert($statusMessage)
@@ -1450,27 +1470,32 @@ private struct StorageSettingsView: View {
 
     private enum ExportKind { case json, csv, zip }
 
+    private func makeBackupLibraryPayload(notes: [StoredNote]) -> BackupService.BackupLibraryPayload {
+        var payload = BackupService.BackupLibraryPayload()
+        payload.notes = notes
+        payload.collections = coordinator.collections
+        payload.likedNotes = coordinator.likedNotes
+        payload.bookmarkedNotes = coordinator.bookmarkedNotes
+        payload.authorRemarks = coordinator.authorRemarks
+        payload.hiddenMediaIDs = coordinator.hiddenMediaIDs
+        payload.sortOrder = settings.defaults.string(forKey: "library.sortOrder")
+        payload.settings = coordinator.exportSettingsSnapshot()
+        return payload
+    }
+
     private func export(_ kind: ExportKind) {
-        isWorking = true
+        isExporting = true
         AppFeedback.play(.confirmation)
         let tasks = coordinator.tasks
         let notes = coordinator.notes
         Task {
-            defer { isWorking = false }
+            defer { isExporting = false }
             do {
                 let url: URL
                 var incompleteNotice: String?
                 switch kind {
                 case .json:
-                    var payload = BackupService.BackupLibraryPayload()
-                    payload.notes = notes
-                    payload.collections = coordinator.collections
-                    payload.likedNotes = coordinator.likedNotes
-                    payload.bookmarkedNotes = coordinator.bookmarkedNotes
-                    payload.authorRemarks = coordinator.authorRemarks
-                    payload.hiddenMediaIDs = coordinator.hiddenMediaIDs
-                    payload.sortOrder = settings.defaults.string(forKey: "library.sortOrder")
-                    payload.settings = coordinator.exportSettingsSnapshot()
+                    let payload = makeBackupLibraryPayload(notes: notes)
                     url = try await BackupService.shared.exportJSON(tasks: tasks, library: payload)
                 case .csv:
                     let csvData = await BackupService.shared.exportCSV(notes: notes)
@@ -1485,7 +1510,8 @@ private struct StorageSettingsView: View {
                     try csvData.write(to: csvURL, options: .atomic)
                     url = csvURL
                 case .zip:
-                    let archive = try await BackupService.shared.exportArchive(notes)
+                    let payload = makeBackupLibraryPayload(notes: notes)
+                    let archive = try await BackupService.shared.exportArchive(notes, tasks: tasks, library: payload)
                     url = archive.url
                     if !archive.failures.isEmpty {
                         // An incomplete archive is still offered, but show the
@@ -1493,6 +1519,10 @@ private struct StorageSettingsView: View {
                         incompleteNotice = L10n.format("backup.error.missing", archive.failures.count)
                         AppFeedback.play(.warning)
                     }
+                }
+                guard isVisible else {
+                    removeTemporaryItem(url.deletingLastPathComponent())
+                    return
                 }
                 let file = ExportFile(url: url)
                 if let incompleteNotice {
@@ -1511,14 +1541,15 @@ private struct StorageSettingsView: View {
     private func handleImport(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            isWorking = true
+            isImporting = true
             backupSummary = nil
             Task {
-                defer { isWorking = false }
+                defer { isImporting = false }
                 do {
                     let document = try await BackupService.shared.importBackup(from: url)
                     let summary = try await coordinator.applyBackup(document)
                     backupSummary = summary
+                    await refreshStorage()
                     AppFeedback.play(.success)
                 } catch {
                     statusMessage = error.localizedDescription
